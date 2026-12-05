@@ -21,7 +21,21 @@ import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.entities.Role;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
+import net.dv8tion.jda.api.entities.ISnowflake;
+import net.dv8tion.jda.api.entities.channel.ChannelType;
+import net.dv8tion.jda.api.entities.channel.unions.GuildChannelUnion;
+import net.dv8tion.jda.api.entities.channel.unions.MessageChannelUnion;
+import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent;
+import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.interactions.AutoCompleteQuery;
+import net.dv8tion.jda.api.interactions.commands.CommandAutoCompleteInteraction;
 import net.dv8tion.jda.api.events.interaction.component.ButtonInteractionEvent;
+import net.dv8tion.jda.api.interactions.commands.OptionMapping;
+import net.dv8tion.jda.api.interactions.commands.OptionType;
+import net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction;
+import net.dv8tion.jda.api.utils.data.DataObject;
+import gnu.trove.map.TLongObjectMap;
+import gnu.trove.map.hash.TLongObjectHashMap;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.components.buttons.ButtonInteraction;
 
@@ -38,32 +52,44 @@ import net.dv8tion.jda.api.interactions.components.buttons.ButtonInteraction;
  * Die Ereignisklasse selbst ist keine Schnittstelle; sie wird echt gebaut und
  * leitet an eine {@link ButtonInteraction}-Attrappe weiter.
  */
-final class Attrappen {
+public final class Attrappen {
+
+	/** Als Ergebnis eintragen, wenn queue(erfolg) gelingen soll, aber nichts (null) liefert (RestAction<Void>). */
+	public static final Object OHNE_WERT = new Object();
 
 	private Attrappen() {
 	}
 
 	/** Aufzeichnung aller Aufrufe samt Steuerung von Fehlern und Quittungen. */
-	static final class Protokoll {
+	public static final class Protokoll {
 		private final List<String> zeilen = new CopyOnWriteArrayList<>();
 		/** Ziele (z. B. "kanal.delete"), deren complete()/queue() eine Ausnahme wirft. */
-		final Set<String> scheitern = java.util.concurrent.ConcurrentHashMap.newKeySet();
+		public final Set<String> scheitern = java.util.concurrent.ConcurrentHashMap.newKeySet();
 		/** Rückgabewert, den queue(consumer)/complete() je Ziel liefert (z. B. der Hook). */
-		final Map<String, Object> ergebnisse = new HashMap<>();
+		public final Map<String, Object> ergebnisse = new HashMap<>();
 		/** Hält die Quittungs-Rückrufe (deferReply/deferEdit) an, bis der Test sie freigibt. */
-		volatile boolean quittungenHalten;
+		public volatile boolean quittungenHalten;
 		private final List<Runnable> gehalten = new CopyOnWriteArrayList<>();
 
-		void add(String zeile) {
+		public void add(String zeile) {
 			zeilen.add(zeile);
 		}
 
-		List<String> alle() {
+		/** Leert die Aufzeichnung (die Attrappen schreiben weiter in dasselbe Protokoll) samt Steuerung. */
+		public void leeren() {
+			zeilen.clear();
+			scheitern.clear();
+			ergebnisse.clear();
+			gehalten.clear();
+			quittungenHalten = false;
+		}
+
+		public List<String> alle() {
 			return List.copyOf(zeilen);
 		}
 
 		/** Position der ersten Zeile, die den Text enthält, sonst -1. */
-		int index(String teil) {
+		public int index(String teil) {
 			final List<String> kopie = alle();
 			for (int i = 0; i < kopie.size(); i++) {
 				if (kopie.get(i).contains(teil)) {
@@ -73,11 +99,11 @@ final class Attrappen {
 			return -1;
 		}
 
-		boolean enthaelt(String teil) {
+		public boolean enthaelt(String teil) {
 			return index(teil) >= 0;
 		}
 
-		void freigeben() {
+		public void freigeben() {
 			quittungenHalten = false;
 			final List<Runnable> kopie = new ArrayList<>(gehalten);
 			gehalten.clear();
@@ -85,7 +111,7 @@ final class Attrappen {
 		}
 
 		/** Wartet (die Knopf-Arbeit läuft in einem eigenen Thread), bis die Bedingung gilt. */
-		boolean warteBis(Supplier<Boolean> bedingung) {
+		public boolean warteBis(Supplier<Boolean> bedingung) {
 			final long ende = System.currentTimeMillis() + 8000;
 			while (System.currentTimeMillis() < ende) {
 				if (bedingung.get()) {
@@ -102,7 +128,7 @@ final class Attrappen {
 		}
 
 		/** Wartet auf die Zeile und dann, bis das Protokoll kurz still steht (der Thread schreibt weiter). */
-		boolean warteAuf(String teil) {
+		public boolean warteAuf(String teil) {
 			if (!warteBis(() -> enthaelt(teil))) {
 				return false;
 			}
@@ -120,7 +146,7 @@ final class Attrappen {
 		}
 
 		/** Kurz abwarten, damit ein (fälschlich) nachlaufender Thread sichtbar würde. */
-		void beruhigen() {
+		public void beruhigen() {
 			try {
 				Thread.sleep(300);
 			} catch (final InterruptedException e) {
@@ -140,9 +166,19 @@ final class Attrappen {
 	 * einen Leerwert.
 	 */
 	@SuppressWarnings("unchecked")
-	static <T> T attrappe(Class<T> typ, String ziel, Protokoll p, Map<String, Function<Object[], Object>> fest) {
+	public static <T> T attrappe(Class<T> typ, String ziel, Protokoll p, Map<String, Function<Object[], Object>> fest) {
+		return typ.cast(attrappeMehrfach(new Class<?>[] { typ }, ziel, p, fest));
+	}
+
+	/**
+	 * Wie {@link #attrappe}, aber für ein Objekt, das mehrere Schnittstellen
+	 * zugleich erfüllt (z. B. ein Kanal, der {@code TextChannel} und
+	 * {@code MessageChannelUnion} ist — so reicht JDA ihn aus Ereignissen heraus).
+	 */
+	public static Object attrappeMehrfach(Class<?>[] typen, String ziel, Protokoll p,
+			Map<String, Function<Object[], Object>> fest) {
 		final Object[] selbst = new Object[1];
-		selbst[0] = Proxy.newProxyInstance(typ.getClassLoader(), new Class<?>[] { typ }, (proxy, m, args) -> {
+		selbst[0] = Proxy.newProxyInstance(typen[0].getClassLoader(), typen, (proxy, m, args) -> {
 			final Object[] a = args == null ? new Object[0] : args;
 			final String name = m.getName();
 			if (m.getDeclaringClass() == Object.class) {
@@ -167,8 +203,9 @@ final class Attrappen {
 					}
 					throw fehler;
 				}
-				final Object ergebnis = p.ergebnisse.get(ziel);
-				if (name.equals("queue") && a.length >= 1 && a[0] instanceof Consumer && ergebnis != null) {
+				final Object roh = p.ergebnisse.get(ziel);
+				final Object ergebnis = roh == OHNE_WERT ? null : roh;
+				if (name.equals("queue") && a.length >= 1 && a[0] instanceof Consumer && roh != null) {
 					final Consumer<Object> erfolg = (Consumer<Object>) a[0];
 					if (p.quittungenHalten) {
 						p.gehalten.add(() -> erfolg.accept(ergebnis));
@@ -198,10 +235,10 @@ final class Attrappen {
 			}
 			return null;
 		});
-		return (T) selbst[0];
+		return selbst[0];
 	}
 
-	static String formatiere(Object[] args) {
+	public static String formatiere(Object[] args) {
 		final List<String> teile = new ArrayList<>();
 		for (final Object o : args) {
 			teile.add(formatiere(o));
@@ -214,7 +251,8 @@ final class Attrappen {
 			return "null";
 		}
 		if (o instanceof MessageEmbed e) {
-			return "Embed[" + e.getTitle() + " | " + e.getDescription() + "]";
+			return "Embed[" + e.getTitle() + " | " + e.getDescription() + "]"
+					+ ((e.getColorRaw() & 0xFFFFFF) == 0xC0392B ? "#FEHLER" : "");
 		}
 		if (o instanceof Collection<?> c) {
 			final List<String> t = new ArrayList<>();
@@ -235,7 +273,7 @@ final class Attrappen {
 	// Entitäten
 	// -----------------------------------------------------------------------
 
-	static TextChannel kanal(Protokoll p, String ziel, String id, String name) {
+	public static TextChannel kanal(Protokoll p, String ziel, String id, String name) {
 		return attrappe(TextChannel.class, ziel, p, Map.of(
 				"getId", a -> id,
 				"getName", a -> name,
@@ -243,7 +281,7 @@ final class Attrappen {
 	}
 
 	/** Server mit den angegebenen Kanälen (Schlüssel = Kanal-ID); Mitglieder kennt er nicht. */
-	static Guild guild(Protokoll p, String id, Map<String, TextChannel> kanaele) {
+	public static Guild guild(Protokoll p, String id, Map<String, TextChannel> kanaele) {
 		return attrappe(Guild.class, "guild", p, Map.of(
 				"getId", a -> id,
 				"getName", a -> "Testserver",
@@ -251,7 +289,7 @@ final class Attrappen {
 				"getMemberById", a -> null));
 	}
 
-	static Member mitglied(Protokoll p, String id, List<String> rollenIds, Set<Permission> rechte) {
+	public static Member mitglied(Protokoll p, String id, List<String> rollenIds, Set<Permission> rechte) {
 		final List<Role> rollen = rollenIds.stream().map(r -> attrappe(Role.class, "rolle", p,
 				Map.<String, Function<Object[], Object>>of("getId", a -> r))).toList();
 		final User nutzer = attrappe(User.class, "nutzer", p, Map.of(
@@ -272,7 +310,7 @@ final class Attrappen {
 	 * DM). Quittungen (deferReply/deferEdit) liefern den Hook, der unter dem
 	 * Ziel "hook" protokolliert.
 	 */
-	static ButtonInteractionEvent knopf(Protokoll p, String komponentenId, Guild guild, Member member) {
+	public static ButtonInteractionEvent knopf(Protokoll p, String komponentenId, Guild guild, Member member) {
 		final InteractionHook hook = attrappe(InteractionHook.class, "hook", p, Map.of());
 		p.ergebnisse.put("ereignis.deferReply", hook);
 		p.ergebnisse.put("ereignis.deferEdit", hook);
@@ -284,5 +322,103 @@ final class Attrappen {
 				"getHook", a -> hook,
 				"getMessage", a -> attrappe(net.dv8tion.jda.api.entities.Message.class, "nachricht", p, Map.of())));
 		return new ButtonInteractionEvent(null, 1L, interaktion);
+	}
+
+	// -----------------------------------------------------------------------
+	// Slash-Befehle
+	// -----------------------------------------------------------------------
+
+	/**
+	 * Kanal, wie JDA ihn aus einem Slash-Ereignis (und aus einer Kanal-Option)
+	 * herausreicht: zugleich {@link TextChannel}, {@link MessageChannelUnion} und
+	 * {@link GuildChannelUnion}. Der Befehlscode castet und fragt per
+	 * {@code instanceof} — mit einer reinen TextChannel-Attrappe ginge das nicht.
+	 */
+	public static TextChannel kanalUnion(Protokoll p, String ziel, String id, String name) {
+		final Object[] selbst = new Object[1];
+		selbst[0] = attrappeMehrfach(
+				new Class<?>[] { TextChannel.class, MessageChannelUnion.class, GuildChannelUnion.class },
+				ziel, p, Map.of(
+						"getId", a -> id,
+						"getIdLong", a -> Long.parseLong(id),
+						"getName", a -> name,
+						"getType", a -> ChannelType.TEXT,
+						"asTextChannel", a -> selbst[0],
+						"getAsMention", a -> "<#" + id + ">"));
+		return (TextChannel) selbst[0];
+	}
+
+	/** Server mit Kanälen, Mitgliedern (Schlüssel = Nutzer-ID) und Rollen (Schlüssel = Rollen-ID). */
+	public static Guild guildMit(Protokoll p, String id, Map<String, TextChannel> kanaele,
+			Map<String, Member> mitglieder, Map<String, Role> rollen) {
+		return attrappe(Guild.class, "guild", p, Map.of(
+				"getId", a -> id,
+				"getName", a -> "Testserver",
+				"getTextChannelById", a -> kanaele.get(String.valueOf(a[0])),
+				"getMemberById", a -> mitglieder.get(String.valueOf(a[0])),
+				"getRoleById", a -> rollen.get(String.valueOf(a[0])),
+				"getCategoryById", a -> null));
+	}
+
+	public static Role rolle(Protokoll p, String id, String name, boolean oeffentlich) {
+		return attrappe(Role.class, "rolle", p, Map.of(
+				"getId", a -> id,
+				"getName", a -> name,
+				"isPublicRole", a -> oeffentlich,
+				"getAsMention", a -> "<@&" + id + ">"));
+	}
+
+	/**
+	 * Eine Slash-Option, so wie JDA sie aus der Discord-Nutzlast baut (echtes
+	 * {@link OptionMapping}). Für USER/ROLE/CHANNEL/MENTIONABLE ist {@code wert}
+	 * die (Attrappen-)Entität mit numerischer ID, sonst String/Long/Boolean.
+	 */
+	public static OptionMapping option(String name, OptionType typ, Object wert) {
+		final TLongObjectMap<Object> aufgeloest = new TLongObjectHashMap<>();
+		final DataObject daten = DataObject.empty().put("name", name).put("type", typ.getKey());
+		switch (typ) {
+			case USER, ROLE, CHANNEL, MENTIONABLE -> {
+				final String id = ((ISnowflake) wert).getId();
+				aufgeloest.put(Long.parseLong(id), wert);
+				daten.put("value", id);
+			}
+			default -> daten.put("value", wert);
+		}
+		return new OptionMapping(daten, aufgeloest, null, null);
+	}
+
+	/**
+	 * Ein Slash-Befehl. {@code guild}/{@code member} dürfen null sein (Aufruf aus
+	 * einer DM). Quittungen (deferReply) liefern den Hook, der unter "hook"
+	 * protokolliert; Antworten stehen als "ereignis.deferReply…" im Protokoll.
+	 */
+	public static SlashCommandInteractionEvent slash(Protokoll p, String befehl, String unterbefehl,
+			List<OptionMapping> optionen, Guild guild, Member member, TextChannel kanal) {
+		final InteractionHook hook = attrappe(InteractionHook.class, "hook", p, Map.of());
+		p.ergebnisse.put("ereignis.deferReply", hook);
+		final Map<String, Function<Object[], Object>> fest = new HashMap<>();
+		fest.put("getName", a -> befehl);
+		fest.put("getSubcommandName", a -> unterbefehl);
+		fest.put("getSubcommandGroup", a -> null);
+		fest.put("getOptions", a -> optionen);
+		fest.put("getGuild", a -> guild);
+		fest.put("getMember", a -> member);
+		fest.put("getUser", a -> member == null ? null : member.getUser());
+		fest.put("getChannel", a -> kanal);
+		fest.put("getHook", a -> hook);
+		final SlashCommandInteraction interaktion = attrappe(SlashCommandInteraction.class, "ereignis", p, fest);
+		return new SlashCommandInteractionEvent(null, 1L, interaktion);
+	}
+
+	/** Autovervollständigung: {@code optionName} ist die Option, die gerade getippt wird, {@code eingabe} ihr bisheriger Text. */
+	public static CommandAutoCompleteInteractionEvent autovervollstaendigen(Protokoll p, String befehl,
+			String optionName, String eingabe, Guild guild) {
+		final Map<String, Function<Object[], Object>> fest = new HashMap<>();
+		fest.put("getName", a -> befehl);
+		fest.put("getGuild", a -> guild);
+		fest.put("getFocusedOption", a -> new AutoCompleteQuery(option(optionName, OptionType.STRING, eingabe)));
+		final CommandAutoCompleteInteraction interaktion = attrappe(CommandAutoCompleteInteraction.class,
+				"ereignis", p, fest);
+		return new CommandAutoCompleteInteractionEvent(null, 1L, interaktion);
 	}
 }
