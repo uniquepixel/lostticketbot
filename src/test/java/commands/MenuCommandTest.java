@@ -17,6 +17,7 @@ import db.PanelDao;
 import model.Menu;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
+import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
 import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
 import net.dv8tion.jda.api.entities.channel.unions.GuildChannelUnion;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
@@ -79,6 +80,18 @@ class MenuCommandTest extends SlashBasis {
 		ausfuehren(slash("menu", "erstellen", m(VERWALTER),
 				Attrappen.option("kanal", OptionType.CHANNEL, voice)));
 		assertTrue(p.enthaelt("Das muss ein Textkanal sein.]#FEHLER"), p.toString());
+		assertEquals(0, zaehle("menus"));
+	}
+
+	@Test
+	@DisplayName("erstellen: Textkanal, den der Server nicht (mehr) kennt — Fehlermeldung statt hängender Interaktion, kein Menü")
+	void erstellenKanalNichtImCache() {
+		final String id = neueId();
+		final Object fremd = Attrappen.attrappeMehrfach(new Class<?>[] { TextChannel.class, GuildChannelUnion.class },
+				"fremdkanal", p, Map.of("getId", a -> id, "getName", a -> "weg", "getType", a -> ChannelType.TEXT));
+		ausfuehren(slash("menu", "erstellen", m(VERWALTER), Attrappen.option("kanal", OptionType.CHANNEL, fremd)));
+		assertTrue(p.enthaelt("]#FEHLER"), p.toString());
+		assertTrue(p.enthaelt("setEphemeral(true)"), p.toString());
 		assertEquals(0, zaehle("menus"));
 	}
 

@@ -58,7 +58,9 @@ public class ConfigCommand extends ListenerAdapter {
 	}
 
 	private void limit(SlashCommandInteractionEvent event, String guildId) {
-		final int wert = event.getOption("anzahl", 0L, OptionMapping::getAsLong).intValue();
+		// Erst begrenzen, dann nach int: intValue() schnitte sonst ab und machte aus 4294967296 eine 0 = „unbegrenzt“.
+		final long roh = event.getOption("anzahl", 0L, OptionMapping::getAsLong);
+		final int wert = (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, roh));
 		try {
 			Verwaltung.limitSetzen(guildId, wert);
 		} catch (final Verwaltung.Fehler f) {

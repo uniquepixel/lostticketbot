@@ -55,7 +55,14 @@ public class MenuCommand extends ListenerAdapter {
 			return;
 		}
 		final Menu.Style style = Verwaltung.stil(event.getOption("stil", "knoepfe", OptionMapping::getAsString));
-		final long id = Verwaltung.menuErstellen(event.getGuild(), text.getId(), style).id();
+		final long id;
+		try {
+			id = Verwaltung.menuErstellen(event.getGuild(), text.getId(), style).id();
+		} catch (final Verwaltung.Fehler f) {
+			// Ohne Antwort bliebe die Interaktion hängen („Anwendung antwortet nicht“).
+			event.replyEmbeds(MessageUtil.error(f.getMessage())).setEphemeral(true).queue();
+			return;
+		}
 		Verwaltung.protokoll(event.getGuild(), event.getUser().getId(), "Slash",
 				"Menü " + id + " angelegt in #" + text.getName());
 		event.replyEmbeds(MessageUtil.embed("Menü angelegt",

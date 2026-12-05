@@ -65,7 +65,7 @@ class ConfigCommandTest extends SlashBasis {
 	@DisplayName("limit: negativ und über 100 werden abgelehnt, das alte Limit bleibt")
 	void limitAusserhalb() {
 		ausfuehren(slash("ticketconfig", "limit", m(VERWALTER), Attrappen.option("anzahl", OptionType.INTEGER, 5L)));
-		for (final long wert : new long[] { -1L, 101L }) {
+		for (final long wert : new long[] { -1L, 101L, 4294967296L, 4294967297L, Long.MIN_VALUE }) {
 			p.leeren();
 			ausfuehren(slash("ticketconfig", "limit", m(VERWALTER), Attrappen.option("anzahl", OptionType.INTEGER, wert)));
 			assertTrue(p.enthaelt("zwischen 0 und 100"), p.toString());
