@@ -183,8 +183,21 @@ public class TicketKanalWaechter extends ListenerAdapter {
 					? null
 					: PanelDao.byId(ticket.panelId()).orElse(null);
 
-			TicketDao.byId(ticket.id()).ifPresent(aktuell -> TranscriptArchiver
-					.archiviereNachKanalLoeschung(guild, aktuell, panel, vonId));
+			final Optional<Ticket> aktuell = TicketDao.byId(ticket.id());
+			if (aktuell.isEmpty()) {
+				return;
+			}
+			// Liegt der Verlauf danach nicht im Storage-Kanal, bleibt das Ticket
+			// stehen und faellt beim naechsten Start wieder auf — so verspricht
+			// es der Kommentar oben. Bis 09.12.2026 wurde ein gescheiterter
+			// Upload nur geloggt und das Ticket trotzdem auf 'deleted' gesetzt;
+			// dann versuchte es nie wieder jemand.
+			if (!TranscriptArchiver.archiviereNachKanalLoeschung(guild, aktuell.get(), panel, vonId)) {
+				System.err.println("Ticket " + ticket.channelName() + " (id " + ticket.id()
+						+ "): Kanal ist weg, der Verlauf liegt noch nicht im Archiv — Ticket bleibt"
+						+ " stehen, der nächste Start versucht es erneut.");
+				return;
+			}
 
 			TicketDao.markDeleted(ticket.id());
 

@@ -1,6 +1,7 @@
 package ticket;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -54,6 +55,7 @@ class KanalGeloeschtTest {
 	private Guild guild;
 	private Category kategorie;
 	private TextChannel logKanal;
+	private TextChannel storageKanal;
 	private long panelId;
 	private boolean verfuegbar;
 
@@ -85,6 +87,10 @@ class KanalGeloeschtTest {
 
 		kategorie = guild.createCategory("weg-test").complete();
 		logKanal = guild.createTextChannel("weg-log").setParent(kategorie).complete();
+		// Eigener Storage-Kanal: seit dem Review vom 09.12.2026 gilt ein Ticket
+		// erst als gelöscht, wenn sein Verlauf dort liegt.
+		storageKanal = guild.createTextChannel("weg-storage").setParent(kategorie).complete();
+		transcript.TranscriptArchiver.setzeStorageFuerTests(storageKanal);
 
 		panelId = PanelDao.create(guild.getId(), "weg-" + System.currentTimeMillis());
 		PanelDao.set(panelId, "category_opened", kategorie.getId());
@@ -116,8 +122,12 @@ class KanalGeloeschtTest {
 		Database.update("DELETE FROM tickets WHERE panel_id = ?", panelId);
 		Database.update("DELETE FROM panel_roles WHERE panel_id = ?", panelId);
 		Database.update("DELETE FROM panels WHERE id = ?", panelId);
+		transcript.TranscriptArchiver.setzeStorageFuerTests(null);
 		if (logKanal != null) {
 			logKanal.delete().complete();
+		}
+		if (storageKanal != null) {
+			storageKanal.delete().complete();
 		}
 		if (kategorie != null) {
 			kategorie.delete().complete();
@@ -192,6 +202,30 @@ class KanalGeloeschtTest {
 		}
 		assertTrue(inhalt.contains("Ich bewerbe mich für LOST Family."),
 				"Die Nachrichten aus der Datenbank stehen nicht in der geretteten Datei");
+	}
+
+	@Test
+	@DisplayName("Review: liegt der Verlauf nicht im Storage, bleibt das verwaiste Ticket stehen — der nächste Abgleich holt es nach")
+	void ohneStorageBleibtTicketStehen() {
+		final long ticketId = TicketDao.create(guild.getId(), panelId, 4, "999999999999999998",
+				"weg-0004", guild.getSelfMember().getId());
+		nachricht(ticketId, "m-4", false, "Das darf nicht verloren gehen.");
+
+		transcript.TranscriptArchiver.setzeStorageFuerTests(null);
+		try {
+			TicketKanalWaechter.nachholen(guild);
+		} finally {
+			transcript.TranscriptArchiver.setzeStorageFuerTests(storageKanal);
+		}
+		final Ticket zwischen = TicketDao.byId(ticketId).orElseThrow();
+		assertNotEquals(Ticket.Status.DELETED, zwischen.status(),
+				"Ohne Archiv darf das Ticket nicht als erledigt gelten — sonst versucht es nie wieder jemand");
+		assertFalse(transcript.TranscriptArchiver.istArchiviert(ticketId));
+
+		// Der nächste Abgleich (beim nächsten Start) mit erreichbarem Storage:
+		TicketKanalWaechter.nachholen(guild);
+		assertEquals(Ticket.Status.DELETED, TicketDao.byId(ticketId).orElseThrow().status());
+		assertTrue(transcript.TranscriptArchiver.istArchiviert(ticketId));
 	}
 
 	@Test

@@ -138,7 +138,7 @@ public final class TicketEndpoints {
 
 		final String status = anfrage.param("status", "");
 		final String suche = anfrage.param("q", "");
-		final int limit = Math.min(anfrage.intParam("limit", 50), 200);
+		final int limit = Math.max(1, Math.min(anfrage.intParam("limit", 50), 200));
 		final int offset = Math.max(anfrage.intParam("offset", 0), 0);
 
 		final StringBuilder wo = new StringBuilder("WHERE t.guild_id = ? AND t.panel_id IN (")
@@ -319,7 +319,7 @@ public final class TicketEndpoints {
 		final int gesamt = Database.count("SELECT COUNT(*) FROM legacy_transcripts " + wo, werte.toArray());
 
 		final List<Object> mitSeite = new ArrayList<>(werte);
-		mitSeite.add(Math.min(anfrage.intParam("limit", 50), 200));
+		mitSeite.add(Math.max(1, Math.min(anfrage.intParam("limit", 50), 200)));
 		mitSeite.add(Math.max(anfrage.intParam("offset", 0), 0));
 
 		final List<Map<String, Object>> zeilen = Database.query(

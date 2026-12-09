@@ -158,7 +158,9 @@ public class TicketInteractions extends ListenerAdapter {
 		// ist ein Rennen: queue() bestaetigt asynchron, und wenn der Hook
 		// benutzt wird, bevor die Bestaetigung bei Discord angekommen ist,
 		// antwortet Discord mit 10062 "Unknown interaction".
-		event.deferReply(true).queue(hook -> new Thread(() -> {
+		event.deferReply(true).queue(hook -> util.Hintergrund.starte("ticket-open-" + member.getId(),
+				text -> hook.editOriginalEmbeds(MessageUtil.error(text)).queue(),
+				() -> {
 			final Optional<Panel> maybePanel = PanelDao.byId(panelId);
 			if (maybePanel.isEmpty()) {
 				event.getHook().editOriginalEmbeds(
@@ -209,7 +211,7 @@ public class TicketInteractions extends ListenerAdapter {
 			event.getHook().editOriginalEmbeds(MessageUtil.embed(null,
 					"Dein Ticket wurde geoeffnet: " + result.channel().getAsMention(),
 					GuildConfigDao.get(guild.getId()).ticketEmbedColor())).queue();
-		}, "ticket-open-" + member.getId()).start());
+		}));
 	}
 
 	/**
@@ -311,7 +313,9 @@ public class TicketInteractions extends ListenerAdapter {
 			return;
 		}
 		// Siehe handleOpen: erst die Quittung abwarten, dann arbeiten.
-		event.deferEdit().queue(hook -> new Thread(() -> {
+		event.deferEdit().queue(hook -> util.Hintergrund.starte("ticket-close-" + ticketId,
+				text -> hook.editOriginal(text).setComponents(List.of()).queue(),
+				() -> {
 			final Optional<Ticket> maybeTicket = TicketDao.byId(ticketId);
 			if (maybeTicket.isEmpty() || !maybeTicket.get().isOpen()) {
 				event.getHook().editOriginal("Dieses Ticket ist bereits geschlossen.")
@@ -350,7 +354,7 @@ public class TicketInteractions extends ListenerAdapter {
 				event.getHook().editOriginal("Das Schliessen ist fehlgeschlagen: " + e.getMessage())
 						.setComponents(List.of()).queue();
 			}
-		}, "ticket-close-" + ticketId).start());
+		}));
 	}
 
 	/**
@@ -397,7 +401,9 @@ public class TicketInteractions extends ListenerAdapter {
 			return;
 		}
 		// Nur fuer den Klickenden: die Datei enthaelt den ganzen Verlauf.
-		event.deferReply(true).queue(hook -> new Thread(() -> {
+		event.deferReply(true).queue(hook -> util.Hintergrund.starte("transcript-" + ticketId,
+				text -> hook.editOriginalEmbeds(MessageUtil.error(text)).queue(),
+				() -> {
 			final Optional<Ticket> ticket = TicketDao.byId(ticketId);
 			if (ticket.isEmpty()) {
 				hook.editOriginalEmbeds(MessageUtil.error("Dieses Ticket gibt es nicht mehr.")).queue();
@@ -410,7 +416,7 @@ public class TicketInteractions extends ListenerAdapter {
 				hook.editOriginalEmbeds(MessageUtil.error(
 						"Das Transcript konnte nicht erzeugt werden.")).queue();
 			}
-		}, "transcript-" + ticketId).start());
+		}));
 	}
 
 	private void handleReopen(ButtonInteractionEvent event, long ticketId) {
@@ -420,7 +426,9 @@ public class TicketInteractions extends ListenerAdapter {
 			return;
 		}
 
-		event.deferReply(true).queue(hook -> new Thread(() -> {
+		event.deferReply(true).queue(hook -> util.Hintergrund.starte("ticket-reopen-" + ticketId,
+				text -> hook.editOriginalEmbeds(MessageUtil.error(text)).queue(),
+				() -> {
 			final Optional<Ticket> maybeTicket = TicketDao.byId(ticketId);
 			if (maybeTicket.isEmpty()) {
 				hook.editOriginalEmbeds(MessageUtil.error("Dieses Ticket gibt es nicht mehr.")).queue();
@@ -461,7 +469,7 @@ public class TicketInteractions extends ListenerAdapter {
 				hook.editOriginalEmbeds(MessageUtil.error(
 						"Wiedereröffnen fehlgeschlagen: " + e.getMessage())).queue();
 			}
-		}, "ticket-reopen-" + ticketId).start());
+		}));
 	}
 
 	// -----------------------------------------------------------------------
@@ -519,7 +527,9 @@ public class TicketInteractions extends ListenerAdapter {
 			return;
 		}
 
-		event.deferEdit().queue(hook -> new Thread(() -> {
+		event.deferEdit().queue(hook -> util.Hintergrund.starte("ticket-delete-" + ticketId,
+				text -> hook.editOriginal(text).setComponents(List.of()).queue(),
+				() -> {
 			final Optional<Ticket> maybeTicket = TicketDao.byId(ticketId);
 			if (maybeTicket.isEmpty()) {
 				event.getHook().editOriginal("Dieses Ticket gibt es nicht mehr.")
@@ -543,7 +553,14 @@ public class TicketInteractions extends ListenerAdapter {
 			try {
 				event.getHook().editOriginal("Verlauf wird gesichert, dann fällt der Kanal.")
 						.setComponents(List.of()).complete();
-				TicketService.delete(guild, ticket, panel, member.getId());
+				if (!TicketService.delete(guild, ticket, panel, member.getId())) {
+					// Ein zweiter Klick auf "Ja, löschen", während der erste lief.
+					event.getHook().editOriginal("Dieses Ticket ist bereits gelöscht.")
+							.setComponents(List.of()).queue(ok -> {
+							}, err -> {
+							});
+					return;
+				}
 				System.out.println("Ticket " + ticket.channelName() + " gelöscht von "
 						+ member.getUser().getName());
 			} catch (final RuntimeException e) {
@@ -553,7 +570,7 @@ public class TicketInteractions extends ListenerAdapter {
 						}, err -> {
 						});
 			}
-		}, "ticket-delete-" + ticketId).start());
+		}));
 	}
 
 	private static long parseId(String componentId, String prefix) {

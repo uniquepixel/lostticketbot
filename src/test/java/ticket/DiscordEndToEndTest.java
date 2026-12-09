@@ -57,6 +57,7 @@ class DiscordEndToEndTest {
 	private Guild guild;
 	private Category kategorie;
 	private TextChannel logKanal;
+	private TextChannel storageKanal;
 	private long panelId;
 	private String kanalId;
 	private boolean verfuegbar;
@@ -88,6 +89,8 @@ class DiscordEndToEndTest {
 
 		kategorie = guild.createCategory("e2e-test").complete();
 		logKanal = guild.createTextChannel("e2e-log").setParent(kategorie).complete();
+		storageKanal = guild.createTextChannel("e2e-storage").setParent(kategorie).complete();
+		transcript.TranscriptArchiver.setzeStorageFuerTests(storageKanal);
 
 		panelId = PanelDao.create(guild.getId(), "e2e-" + System.currentTimeMillis());
 		PanelDao.set(panelId, "category_opened", kategorie.getId());
@@ -111,8 +114,12 @@ class DiscordEndToEndTest {
 			}
 			TicketDao.byChannel(kanalId).ifPresent(t -> Database.update("DELETE FROM tickets WHERE id = ?", t.id()));
 		}
+		transcript.TranscriptArchiver.setzeStorageFuerTests(null);
 		if (logKanal != null) {
 			logKanal.delete().complete();
+		}
+		if (storageKanal != null) {
+			storageKanal.delete().complete();
 		}
 		if (kategorie != null) {
 			kategorie.delete().complete();
@@ -295,6 +302,15 @@ class DiscordEndToEndTest {
 		TicketService.delete(guild, ticket, panel, guild.getSelfMember().getId());
 
 		assertTrue(kanalIstWeg(kanalId), "Der Kanal steht noch auf dem Server");
+
+		// Review 09.12.2026: der Verlauf liegt im Storage-Kanal, und zwar als Archiv-Post dieses Tickets.
+		final String archivPost = Database.queryOne(
+				"SELECT storage_message_id FROM transcript_archives WHERE ticket_id = ?",
+				rs -> rs.getString(1), ticket.id()).orElseThrow(
+						() -> new AssertionError("Kein Archiv-Zeiger — der Kanal fiel ohne Archiv"));
+		final var post = storageKanal.retrieveMessageById(archivPost).complete();
+		assertTrue(post.getContentRaw().contains("Ticket-ID " + ticket.id()), post.getContentRaw());
+		assertEquals(1, post.getAttachments().size(), "Der Volltext (JSON) fehlt am Archiv-Post");
 
 		// Der Kanal ist weg — der Nachweis, dass es ihn gab, muss bleiben.
 		final var loeschEintrag = logEintragMitTitel("Ticket gelöscht");

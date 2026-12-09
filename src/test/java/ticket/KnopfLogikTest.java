@@ -27,6 +27,8 @@ import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
 import ticket.Attrappen.Protokoll;
+import transcript.TranscriptArchiver;
+import transcript.TranscriptRecorder;
 
 /**
  * Die Knöpfe unter und in einem Ticket ({@link TicketInteractions}):
@@ -76,6 +78,7 @@ class KnopfLogikTest {
 		if (guildId != null) {
 			aufraeumen();
 		}
+		TranscriptArchiver.setzeStorageFuerTests(null);
 		Database.shutdown();
 	}
 
@@ -90,6 +93,23 @@ class KnopfLogikTest {
 		zaehler++;
 		kanal = Attrappen.kanal(p, "ticketkanal", "kanal-" + guildId, "ticket-" + zaehler);
 		guild = serverMit(kanal);
+		// Ein Storage-Kanal als Attrappe: ohne ihn darf seit dem Review vom
+		// 09.12.2026 kein Ticketkanal mehr fallen.
+		storageAn();
+	}
+
+	private void storageAn() {
+		final TextChannel storage = Attrappen.kanal(p, "storage", "storage-" + guildId, "ticket-storage");
+		p.ergebnisse.put("storage.sendMessage", Attrappen.attrappe(net.dv8tion.jda.api.entities.Message.class,
+				"archivpost", p, Map.of("getId", a -> "archivpost-" + guildId)));
+		TranscriptArchiver.setzeStorageFuerTests(storage);
+	}
+
+	/** Eine Nachricht eines Menschen im Verlauf — sonst gäbe es nichts zu sichern. */
+	private void menschSchrieb(long ticketId) {
+		Database.update("INSERT INTO ticket_messages (ticket_id, message_id, author_id, author_name, author_bot, "
+				+ "content, sent_at) VALUES (?, ?, ?, 'mensch', false, 'Ich beschwere mich.', CURRENT_TIMESTAMP)",
+				ticketId, "msg-" + ticketId, EROEFFNER);
 	}
 
 	@AfterEach
@@ -357,6 +377,101 @@ class KnopfLogikTest {
 		druecke(TicketInteractions.DELETE_CONFIRM_PREFIX + t.id(), team());
 		assertTrue(p.warteBis(() -> status(t.id()) == Ticket.Status.DELETED), p.toString());
 		assertTrue(p.enthaelt("logkanal.sendMessageEmbeds"), p.toString());
+		assertFalse(p.enthaelt("ticketkanal.delete"), p.toString());
+	}
+
+	// -----------------------------------------------------------------------
+	// Review 09.12.2026: kein Kanal fällt ohne Archiv im Storage
+	// -----------------------------------------------------------------------
+
+	@Test
+	@DisplayName("Review: Löschen schreibt den Archiv-Post in den Storage, BEVOR der Kanal fällt")
+	void loeschenArchivVorKanal() {
+		final Ticket t = ticket(false);
+		menschSchrieb(t.id());
+		druecke(TicketInteractions.DELETE_CONFIRM_PREFIX + t.id(), team());
+		assertTrue(p.warteBis(() -> status(t.id()) == Ticket.Status.DELETED), p.toString());
+		final int archiv = p.index("storage.sendMessage.complete");
+		assertTrue(archiv >= 0, "kein Archiv-Post im Storage: " + p);
+		assertTrue(archiv < p.index("ticketkanal.delete"), p.toString());
+		assertTrue(TranscriptArchiver.istArchiviert(t.id()));
+	}
+
+	@Test
+	@DisplayName("Review: scheitert der Archiv-Upload, bleibt der Kanal stehen und das Ticket unverändert")
+	void loeschenArchivScheitert() {
+		final Ticket t = ticket(false);
+		menschSchrieb(t.id());
+		p.scheitern.add("storage.sendMessage");
+		druecke(TicketInteractions.DELETE_CONFIRM_PREFIX + t.id(), team());
+		ausgabe();
+		assertTrue(p.warteAuf("Das Löschen ist fehlgeschlagen"), p.toString());
+		assertFalse(p.enthaelt("ticketkanal.delete"), "Kanal fiel ohne Archiv: " + p);
+		assertFalse(p.enthaelt("Ticket gelöscht"), "Log behauptet ein Löschen, das nicht stattfand: " + p);
+		assertEquals(Ticket.Status.CLOSED, status(t.id()));
+	}
+
+	@Test
+	@DisplayName("Review: ohne erreichbaren Storage-Kanal fällt kein Kanal, ein offenes Ticket bleibt offen")
+	void loeschenOhneStorage() {
+		final Ticket t = ticket(true);
+		menschSchrieb(t.id());
+		TranscriptArchiver.setzeStorageFuerTests(null);
+		druecke(TicketInteractions.DELETE_CONFIRM_PREFIX + t.id(), admin());
+		assertTrue(p.warteAuf("Das Löschen ist fehlgeschlagen"), p.toString());
+		assertFalse(p.enthaelt("ticketkanal.delete"), "Kanal fiel ohne Archiv: " + p);
+		assertEquals(Ticket.Status.OPEN, status(t.id()), "Gescheitertes Löschen darf nichts umstellen");
+	}
+
+	@Test
+	@DisplayName("Review: Löschen wartet, bis laufende Anhang-Spiegelungen fertig sind")
+	void loeschenWartetAufSpiegel() {
+		final Ticket t = ticket(false);
+		menschSchrieb(t.id());
+		TranscriptRecorder.spiegelBeginnt(t.id());
+		try {
+			druecke(TicketInteractions.DELETE_CONFIRM_PREFIX + t.id(), team());
+			p.beruhigen();
+			p.beruhigen();
+			assertFalse(p.enthaelt("storage.sendMessage"), "Archiv vor dem Anhang: " + p);
+			assertFalse(p.enthaelt("ticketkanal.delete"), "Kanal fiel, während der Anhang noch lief: " + p);
+		} finally {
+			TranscriptRecorder.spiegelEndet(t.id());
+		}
+		assertTrue(p.warteBis(() -> status(t.id()) == Ticket.Status.DELETED), p.toString());
+		assertTrue(p.index("storage.sendMessage") < p.index("ticketkanal.delete"), p.toString());
+	}
+
+	@Test
+	@DisplayName("Review: Doppelklick auf „Ja, löschen“ archiviert und löscht nur einmal")
+	void loeschenDoppelklick() {
+		final Ticket t = ticket(false);
+		menschSchrieb(t.id());
+		final Member wer = team();
+		final Thread zweiter = new Thread(() -> druecke(TicketInteractions.DELETE_CONFIRM_PREFIX + t.id(), wer));
+		zweiter.start();
+		druecke(TicketInteractions.DELETE_CONFIRM_PREFIX + t.id(), wer);
+		assertTrue(p.warteBis(() -> status(t.id()) == Ticket.Status.DELETED), p.toString());
+		assertTrue(p.warteAuf("bereits gelöscht"), p.toString());
+		assertEquals(1, p.alle().stream().filter(z -> z.startsWith("ticketkanal.delete(")).count(), p.toString());
+		assertEquals(1, p.alle().stream().filter(z -> z.startsWith("storage.sendMessage(")).count(), p.toString());
+		assertEquals(1, p.alle().stream().filter(z -> z.startsWith("logkanal.sendMessageEmbeds(")).count(),
+				p.toString());
+	}
+
+	@Test
+	@DisplayName("Review: ein Error im Arbeitsthread (vor dem eigentlichen try) bekommt trotzdem eine Antwort")
+	void errorImThreadAntwortetTrotzdem() {
+		final Ticket t = ticket(false);
+		// Ein Mitglied, dessen Rechteabfrage mit einem Error scheitert — so wie
+		// ein NoClassDefFoundError nach einem Jar-Tausch.
+		final Member kaputt = Attrappen.attrappe(Member.class, "mitglied", p, Map.of(
+				"getId", a -> TEAMLER,
+				"isOwner", a -> {
+					throw new NoClassDefFoundError("simuliert");
+				}));
+		druecke(TicketInteractions.DELETE_CONFIRM_PREFIX + t.id(), kaputt);
+		assertTrue(p.warteAuf("hook.editOriginal(" + util.Hintergrund.FEHLERTEXT), p.toString());
 		assertFalse(p.enthaelt("ticketkanal.delete"), p.toString());
 	}
 

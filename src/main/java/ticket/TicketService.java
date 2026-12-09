@@ -394,19 +394,59 @@ public final class TicketService {
 	 * Ein noch offenes Ticket wird hier nur in der Datenbank geschlossen. Den
 	 * Kanal umzubenennen und in die Abgelegt-Kategorie zu schieben, um ihn eine
 	 * Sekunde spaeter zu loeschen, waeren zwei Discord-Aufrufe fuer nichts.
+	 *
+	 * @return {@code false}, wenn das Ticket schon geloescht war (nichts getan)
+	 * @throws VerlaufNichtGesichert wenn der Verlauf nicht im Storage-Kanal
+	 *         liegt — dann ist nichts geloescht und nichts umgestellt
 	 */
-	public static void delete(Guild guild, Ticket ticket, Panel panel, String byUserId) {
+	public static boolean delete(Guild guild, Ticket ticket, Panel panel, String byUserId) {
+		// Laufende Anhang-Spiegelungen vor der Sperre abwarten: die Sperren
+		// sind gestreift, und wer zufaellig denselben Streifen trifft (etwa
+		// beim Oeffnen), soll nicht bis zu anderthalb Minuten mitwarten.
+		transcript.TranscriptRecorder.warteAufSpiegel(ticket.id(), TranscriptArchiver.SPIEGEL_WARTEN_MS);
+		// Unter derselben Sperre wie close(): zwei Klicks auf "Ja, löschen"
+		// archivierten sonst beide, schrieben zwei Log-Einträge, und der
+		// zweite scheiterte am schon gelöschten Kanal (Review 09.12.2026).
+		synchronized (sperre("ticket:" + ticket.id())) {
+			final Optional<Ticket> aktuell = TicketDao.byId(ticket.id());
+			if (aktuell.isEmpty() || aktuell.get().status() == Ticket.Status.DELETED) {
+				return false;
+			}
+			loescheGesperrt(guild, aktuell.get(), panel, byUserId);
+			return true;
+		}
+	}
+
+	/** Der Verlauf liegt nicht im Storage-Kanal — deshalb bleibt der Kanal stehen. */
+	public static final class VerlaufNichtGesichert extends RuntimeException {
+		private static final long serialVersionUID = 1L;
+
+		VerlaufNichtGesichert(String nachricht) {
+			super(nachricht);
+		}
+	}
+
+	private static void loescheGesperrt(Guild guild, Ticket ticket, Panel panel, String byUserId) {
+		// Erst sichern, dann (bei einem offenen Ticket) in der Datenbank
+		// schliessen: scheitert das Sichern, soll sich am Ticket nichts
+		// geaendert haben. Auch dann archivieren, wenn beim Schliessen schon
+		// archiviert wurde: nach dem Schliessen schreibt der Mitschnitt weiter,
+		// und was das Team danach noch besprochen hat, stuende sonst nur in der
+		// Datenbank — dem Teil, den dieses System ausdruecklich als wegwerfbar
+		// behandelt.
+		//
+		// Liegt der Verlauf danach NICHT im Storage-Kanal (Upload gescheitert,
+		// Storage-Kanal nicht erreichbar, Anhaenge noch in der Spiegelung),
+		// faellt der Kanal nicht. Bis 09.12.2026 wurde der Fehlschlag nur
+		// geloggt und trotzdem geloescht.
+		if (!TranscriptArchiver.archiviereVorDemLoeschen(guild, ticket, panel, byUserId)) {
+			throw new VerlaufNichtGesichert("Der Verlauf konnte nicht im Archiv gesichert werden, "
+					+ "deshalb bleibt der Kanal stehen. Bitte in ein paar Minuten noch einmal versuchen.");
+		}
 		if (ticket.isOpen()) {
 			TicketDao.close(ticket.id(), byUserId, "vor dem Löschen geschlossen",
 					ticket.channelName());
 		}
-		// Auch dann, wenn beim Schliessen schon archiviert wurde: nach dem
-		// Schliessen schreibt der Mitschnitt weiter, und was das Team danach
-		// noch besprochen hat, stuende sonst nur in der Datenbank — dem Teil,
-		// den dieses System ausdruecklich als wegwerfbar behandelt.
-		TicketDao.byId(ticket.id()).ifPresent(
-				aktuell -> TranscriptArchiver.archiviereVorDemLoeschen(
-						guild, aktuell, panel, byUserId));
 
 		final TextChannel channel = guild.getTextChannelById(ticket.channelId());
 		if (channel != null) {

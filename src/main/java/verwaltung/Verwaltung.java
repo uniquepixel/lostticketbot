@@ -159,7 +159,7 @@ public final class Verwaltung {
 		for (final var e : roh.entrySet()) {
 			final PanelCommand.Field f = feld(e.getKey());
 			final String r = e.getValue() == null ? "" : e.getValue().trim();
-			final Object wert;
+			Object wert;
 			try {
 				wert = switch (f.kind) {
 					case NUMBER -> Integer.parseInt(r);
@@ -168,6 +168,15 @@ public final class Verwaltung {
 				};
 			} catch (final IllegalArgumentException ex) {
 				throw new Fehler("„" + r + "“ passt nicht zum Feld " + f.name().toLowerCase() + ".");
+			}
+			// Kategorie/Log-Kanal: gespeichert wird die bereinigte ID, nicht die
+			// Eingabe. Bis 09.12.2026 prüfte pruefeFeld die bereinigte ID, in die
+			// Datenbank ging aber der Rohtext — eine eingefügte Erwähnung
+			// "<#123…>" landete so in category_opened, und jedes Öffnen in
+			// diesem Panel scheiterte danach an JDAs Snowflake-Parser.
+			if (wert != null && (f == PanelCommand.Field.KATEGORIE_OFFEN
+					|| f == PanelCommand.Field.KATEGORIE_GESCHLOSSEN || f == PanelCommand.Field.LOG_KANAL)) {
+				wert = idOderFehler((String) wert, f == PanelCommand.Field.LOG_KANAL ? "Kanal" : "Kategorie");
 			}
 			pruefeFeld(guild, f, wert);
 			geprueft.put(f, wert);
@@ -386,6 +395,10 @@ public final class Verwaltung {
 		if (stil < 1 || stil > 4) {
 			throw new Fehler("Knopfstil muss 1 (blau), 2 (grau), 3 (grün) oder 4 (rot) sein.");
 		}
+		if (position != null && (position < 0 || position > 999)) {
+			// Die Spalte ist SMALLINT; 40000 endete vorher als 500 aus der Datenbank.
+			throw new Fehler("Die Position muss zwischen 0 und 999 liegen.");
+		}
 		final int pos = position != null ? position
 				: alt.map(MenuEntry::position).orElse(vorhanden.size());
 		MenuDao.addEntry(menu.id(), panel.id(), l, d, em, stil, pos);
@@ -414,6 +427,24 @@ public final class Verwaltung {
 	 * Discord; nicht auf dem JDA-Ereignisthread aufrufen.
 	 */
 	public static String menuPosten(Guild guild, Menu menu) {
+		// Je Menü am Stück und mit frischem Stand: zwei gleichzeitige „Posten“
+		// (Doppelklick auf der Website, Website und Slash zugleich) sahen beide
+		// „noch nicht gepostet“ und schickten beide eine Nachricht — die zweite
+		// blieb verwaist im Kanal, kein Menü-Befehl räumte sie je weg
+		// (Review 09.12.2026).
+		synchronized (MENU_SPERREN[(int) Math.floorMod(menu.id(), (long) MENU_SPERREN.length)]) {
+			return menuPostenGesperrt(guild, MenuDao.byId(menu.id()).orElse(menu));
+		}
+	}
+
+	private static final Object[] MENU_SPERREN = new Object[16];
+	static {
+		for (int i = 0; i < MENU_SPERREN.length; i++) {
+			MENU_SPERREN[i] = new Object();
+		}
+	}
+
+	private static String menuPostenGesperrt(Guild guild, Menu menu) {
 		final TextChannel kanal = guild.getTextChannelById(menu.channelId());
 		if (kanal == null) {
 			throw new Fehler("Der Kanal des Menüs existiert nicht mehr.");
@@ -465,7 +496,7 @@ public final class Verwaltung {
 		Database.update(
 				"INSERT INTO blacklist (guild_id, subject_id, is_role, reason, added_by) "
 						+ "VALUES (?, ?, ?, ?, ?) ON CONFLICT (guild_id, subject_id) "
-						+ "DO UPDATE SET reason = EXCLUDED.reason, added_by = EXCLUDED.added_by",
+						+ "DO UPDATE SET is_role = EXCLUDED.is_role, reason = EXCLUDED.reason, added_by = EXCLUDED.added_by",
 				guildId, id, istRolle, leerZuNull(grund), von);
 	}
 

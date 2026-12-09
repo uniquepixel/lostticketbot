@@ -98,9 +98,9 @@ public final class TranscriptArchiver {
 	 * und traegt die lesbare Datei ein letztes Mal, denn danach gibt es den
 	 * Kanal nicht mehr, in dem man haette nachsehen koennen.
 	 */
-	public static void archiviereVorDemLoeschen(Guild guild, Ticket ticket, Panel panel,
+	public static boolean archiviereVorDemLoeschen(Guild guild, Ticket ticket, Panel panel,
 			String byUserId) {
-		archive(guild, ticket, panel, byUserId, Anlass.GELOESCHT);
+		return archive(guild, ticket, panel, byUserId, Anlass.GELOESCHT);
 	}
 
 	/**
@@ -111,17 +111,39 @@ public final class TranscriptArchiver {
 	 * deshalb wird laufend mitgeschrieben und nicht erst beim Schliessen aus der
 	 * Kanalhistorie geholt.
 	 */
-	public static void archiviereNachKanalLoeschung(Guild guild, Ticket ticket, Panel panel,
+	public static boolean archiviereNachKanalLoeschung(Guild guild, Ticket ticket, Panel panel,
 			String byUserId) {
-		archive(guild, ticket, panel, byUserId, Anlass.KANAL_ENTFERNT);
+		return archive(guild, ticket, panel, byUserId, Anlass.KANAL_ENTFERNT);
 	}
 
 	public static void archive(Guild guild, Ticket ticket, Panel panel, String closedBy) {
 		archive(guild, ticket, panel, closedBy, Anlass.GESCHLOSSEN);
 	}
 
-	private static void archive(Guild guild, Ticket ticket, Panel panel, String closedBy,
+	/**
+	 * Wie lange vor dem Archivieren auf laufende Anhang-Spiegelungen gewartet
+	 * wird: zwei Wiederholungen (5 s + 30 s) plus Herunter- und Hochladen
+	 * groesserer Dateien.
+	 */
+	public static final long SPIEGEL_WARTEN_MS = 90_000L;
+
+	/**
+	 * @return {@code true}, wenn der Verlauf danach im Storage-Kanal liegt
+	 *         (neu geschrieben, schon aktuell vorhanden, oder es war nichts
+	 *         aufzuzeichnen). Bei {@code false} darf kein Kanal fallen.
+	 */
+	private static boolean archive(Guild guild, Ticket ticket, Panel panel, String closedBy,
 			Anlass anlass) {
+		// Erst die Anhaenge fertig spiegeln lassen, sonst fehlen sie im
+		// Archiv-Post — und beim Loeschen verschwindet mit dem Kanal auch die
+		// Quelle, aus der sie noch zu holen waeren (Review 09.12.2026).
+		final boolean spiegelFertig = TranscriptRecorder.warteAufSpiegel(ticket.id(), SPIEGEL_WARTEN_MS);
+		if (!spiegelFertig && anlass == Anlass.GELOESCHT) {
+			System.err.println("Ticket " + ticket.channelName() + ": Anhänge werden noch gespiegelt — "
+					+ "der Kanal bleibt vorerst stehen.");
+			return false;
+		}
+
 		final List<Row> rows = loadRows(ticket.id());
 		final Map<String, Integer> perAuthor = countPerAuthor(rows);
 
@@ -140,9 +162,11 @@ public final class TranscriptArchiver {
 				&& (anlass == Anlass.GESCHLOSSEN || !archivIstAktuell(ticket.id()));
 
 		String archiveMessageId = null;
+		boolean gesichert = !neuSchreiben;
 		final TextChannel storage = storageChannel();
 		if (storage != null && neuSchreiben) {
 			archiveMessageId = writeArchive(storage, ticket, panel, closedBy, rows);
+			gesichert = archiveMessageId != null;
 		} else if (storage == null && neuSchreiben) {
 			System.err.println("Kein Storage-Kanal — Ticket " + ticket.channelName()
 					+ " wird nicht archiviert. Der Verlauf steht weiterhin in der Datenbank.");
@@ -156,6 +180,22 @@ public final class TranscriptArchiver {
 		// Stelle ist bekannt, WARUM kein Archiv entstand. "nicht archiviert —
 		// kein Storage-Kanal" unter ein Ticket zu schreiben, bei dem schlicht
 		// nichts aufzuzeichnen war, waere eine falsche Fehlermeldung.
+		// Kanal loeschen nur, wenn der Verlauf wirklich im Storage liegt
+		// (Review 09.12.2026). Bis dahin wurde ein Fehlschlag von writeArchive
+		// (oder ein fehlender Storage-Kanal) nur ins Log geschrieben, und der
+		// Kanal fiel trotzdem — der Verlauf stand dann allein in der Datenbank,
+		// dem ausdruecklich wegwerfbaren Teil. Kein Log-Eintrag "geloescht" in
+		// dem Fall: es ist (noch) nichts geloescht, und beim Waechter versucht
+		// es der naechste Start erneut.
+		if (!gesichert && anlass != Anlass.GESCHLOSSEN) {
+			System.err.println("Ticket " + ticket.channelName() + " (id " + ticket.id()
+					+ "): Verlauf konnte nicht im Storage-Kanal gesichert werden"
+					+ (storage == null ? " (kein Storage-Kanal erreichbar)" : "")
+					+ (anlass == Anlass.GELOESCHT ? " — der Kanal bleibt stehen."
+							: " — das Ticket bleibt stehen, der nächste Start versucht es erneut."));
+			return false;
+		}
+
 		final String fussnote;
 		if (archiveMessageId != null) {
 			fussnote = "Archiv: " + archiveMessageId;
@@ -181,9 +221,21 @@ public final class TranscriptArchiver {
 					err -> System.out.println("Schliess-DM: Nutzer " + ticket.ownerId()
 							+ " nicht gefunden."));
 		}
+		return gesichert;
+	}
+
+	/** Nur fuer Tests: ein Storage-Kanal ohne laufenden Bot ({@code null} schaltet zurueck). */
+	private static volatile TextChannel storageFuerTests;
+
+	public static void setzeStorageFuerTests(TextChannel kanal) {
+		storageFuerTests = kanal;
 	}
 
 	private static TextChannel storageChannel() {
+		final TextChannel test = storageFuerTests;
+		if (test != null) {
+			return test;
+		}
 		final String id = Bot.storageChannelId();
 		if (id == null || id.isBlank() || Bot.jda() == null) {
 			return null;

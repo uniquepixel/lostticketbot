@@ -207,7 +207,11 @@ public class TicketApiServer {
 			return true;   // ungesichert nur, wenn bewusst kein Token gesetzt ist
 		}
 		final String kopf = exchange.getRequestHeaders().getFirst("Authorization");
-		return kopf != null && kopf.equals("Bearer " + apiToken);
+		// Zeitkonstant verglichen: String.equals bricht beim ersten falschen
+		// Zeichen ab und verraet so über die Laufzeit, wie viel schon stimmt.
+		return kopf != null && java.security.MessageDigest.isEqual(
+				kopf.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+				("Bearer " + apiToken).getBytes(java.nio.charset.StandardCharsets.UTF_8));
 	}
 
 	private static Map<String, String> parameterLesen(String query) {

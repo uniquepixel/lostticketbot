@@ -119,7 +119,19 @@ public class TranscriptRecorder extends ListenerAdapter {
 			// execute() statt submit(): submit() faengt jede Ausnahme im Future
 			// ab, und wenn niemand den abfragt, verschwindet der Fehler spurlos.
 			// Genau das hat den ersten fehlgeschlagenen Spiegelversuch verborgen.
-			MIRROR.execute(() -> mirrorAttachments(ticketId, rowId, message.getAttachments()));
+			spiegelBeginnt(ticketId);
+			try {
+				MIRROR.execute(() -> {
+					try {
+						mirrorAttachments(ticketId, rowId, message.getAttachments());
+					} finally {
+						spiegelEndet(ticketId);
+					}
+				});
+			} catch (final RuntimeException e) {
+				spiegelEndet(ticketId);
+				throw e;
+			}
 		}
 		return true;
 	}
@@ -348,6 +360,61 @@ public class TranscriptRecorder extends ListenerAdapter {
 						+ " konnte nicht gesichert werden: " + e);
 			}
 		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Laufende Spiegelungen je Ticket
+	// -----------------------------------------------------------------------
+
+	/**
+	 * Wie viele Anhang-Spiegelungen je Ticket noch in der Warteschlange stehen
+	 * oder laufen.
+	 *
+	 * Anlass (Review 09.12.2026): das Spiegeln laeuft asynchron, mit
+	 * Wiederholungen bis zu 35 s und hinter einer Warteschlange von nur zwei
+	 * Faeden. Wer ein Bild ins Ticket stellt und das Team loescht den Kanal
+	 * gleich danach, archivierte bisher, bevor der Anhang im Storage lag: der
+	 * Archiv-Post kannte ihn nicht, und mit dem Kanal verschwand auch die
+	 * Quelle, aus der er noch haette geholt werden koennen.
+	 */
+	private static final java.util.Map<Long, java.util.concurrent.atomic.AtomicInteger> OFFENE_SPIEGEL =
+			new java.util.concurrent.ConcurrentHashMap<>();
+
+	/** Oeffentlich nur fuer Tests; sonst ruft es allein {@link #erfasse}. */
+	public static void spiegelBeginnt(long ticketId) {
+		OFFENE_SPIEGEL.computeIfAbsent(ticketId, k -> new java.util.concurrent.atomic.AtomicInteger())
+				.incrementAndGet();
+	}
+
+	public static void spiegelEndet(long ticketId) {
+		OFFENE_SPIEGEL.computeIfPresent(ticketId, (k, zahl) -> zahl.decrementAndGet() <= 0 ? null : zahl);
+	}
+
+	/** Werden fuer dieses Ticket gerade noch Anhaenge gespiegelt? */
+	public static boolean spiegeltNoch(long ticketId) {
+		return OFFENE_SPIEGEL.containsKey(ticketId);
+	}
+
+	/**
+	 * Wartet, bis alle Anhaenge dieses Tickets im Storage liegen (oder endgueltig
+	 * gescheitert sind), hoechstens {@code maxMs}.
+	 *
+	 * @return {@code true}, wenn nichts mehr offen ist
+	 */
+	public static boolean warteAufSpiegel(long ticketId, long maxMs) {
+		final long ende = System.currentTimeMillis() + maxMs;
+		while (spiegeltNoch(ticketId)) {
+			if (System.currentTimeMillis() >= ende) {
+				return false;
+			}
+			try {
+				Thread.sleep(100);
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return !spiegeltNoch(ticketId);
+			}
+		}
+		return true;
 	}
 
 	/**
