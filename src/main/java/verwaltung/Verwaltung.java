@@ -433,7 +433,11 @@ public final class Verwaltung {
 		// blieb verwaist im Kanal, kein Menü-Befehl räumte sie je weg
 		// (Review 09.12.2026).
 		synchronized (MENU_SPERREN[(int) Math.floorMod(menu.id(), (long) MENU_SPERREN.length)]) {
-			return menuPostenGesperrt(guild, MenuDao.byId(menu.id()).orElse(menu));
+			// Inzwischen gelöscht (Website und Slash zugleich): nicht posten —
+			// die Nachricht gehörte zu keinem Menü mehr und bliebe verwaist.
+			final Menu frisch = MenuDao.byId(menu.id())
+					.orElseThrow(() -> new Fehler("Das Menü gibt es nicht mehr."));
+			return menuPostenGesperrt(guild, frisch);
 		}
 	}
 

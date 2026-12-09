@@ -160,7 +160,9 @@ public class MenuCommand extends ListenerAdapter {
 		final String userId = event.getUser().getId();
 		// Posten wartet auf Discord — deshalb erst quittieren und dann im
 		// eigenen Thread, erst im Callback (sonst 10062 Unknown interaction).
-		event.deferReply(true).queue(hook -> new Thread(() -> {
+		event.deferReply(true).queue(hook -> util.Hintergrund.starte("menu-posten-" + menu.id(),
+				text -> hook.editOriginalEmbeds(MessageUtil.error(text)).queue(),
+				() -> {
 			try {
 				Verwaltung.menuPosten(guild, menu);
 				Verwaltung.protokoll(guild, userId, "Slash", "Menü " + menu.id() + " gepostet/abgeglichen");
@@ -172,7 +174,7 @@ public class MenuCommand extends ListenerAdapter {
 				System.err.println("Menü " + menu.id() + " konnte nicht gepostet werden: " + e);
 				hook.editOriginalEmbeds(MessageUtil.error("Posten fehlgeschlagen: " + e.getMessage())).queue();
 			}
-		}, "menu-posten-" + menu.id()).start());
+		}));
 	}
 
 	private void list(SlashCommandInteractionEvent event, String guildId) {

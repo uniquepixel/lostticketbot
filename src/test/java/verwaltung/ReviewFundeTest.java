@@ -93,4 +93,21 @@ class ReviewFundeTest {
 		assertEquals(1, p.alle().stream().filter(z -> z.startsWith("menukanal.sendMessage(")).count(),
 				"Zweite Menü-Nachricht wäre verwaist im Kanal geblieben: " + p);
 	}
+
+	@Test
+	@DisplayName("Zweitprüfung: ein inzwischen gelöschtes Menü wird nicht mehr gepostet")
+	void geloeschtesMenuNichtPosten() {
+		final long panelId = PanelDao.create(guildId, "review-weg-" + System.nanoTime());
+		final long menuId = MenuDao.create(guildId, KANAL_ID, Menu.Style.BUTTONS);
+		MenuDao.setEmbed(menuId, "Tickets", "Hier öffnen", null, null);
+		MenuDao.addEntry(menuId, panelId, "Hilfe", null, null, 2, 0);
+		final Menu veraltet = MenuDao.byId(menuId).orElseThrow();
+		MenuDao.delete(menuId);
+		final long vorher = p.alle().stream().filter(z -> z.startsWith("menukanal.sendMessage(")).count();
+
+		org.junit.jupiter.api.Assertions.assertThrows(Verwaltung.Fehler.class,
+				() -> Verwaltung.menuPosten(guild, veraltet));
+		assertEquals(vorher, p.alle().stream().filter(z -> z.startsWith("menukanal.sendMessage(")).count(),
+				"Für ein gelöschtes Menü ging eine Nachricht raus: " + p);
+	}
 }

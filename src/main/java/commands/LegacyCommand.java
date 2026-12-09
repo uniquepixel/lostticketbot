@@ -41,7 +41,9 @@ public class LegacyCommand extends ListenerAdapter {
 			return;
 		}
 
-		event.deferReply(true).queue(hook -> new Thread(() -> {
+		event.deferReply(true).queue(hook -> util.Hintergrund.starte("legacy-import",
+				text -> hook.editOriginalEmbeds(MessageUtil.error(text)).queue(),
+				() -> {
 			hook.editOriginalEmbeds(MessageUtil.embed("Import läuft",
 					"Lese " + log.getAsMention() + " durch. Bei mehreren tausend Nachrichten dauert das "
 							+ "einige Minuten — Discord gibt die Historie nur in Hundertergruppen heraus.",
@@ -67,7 +69,7 @@ public class LegacyCommand extends ListenerAdapter {
 				hook.editOriginalEmbeds(MessageUtil.error("Der Import ist abgebrochen: " + e.getMessage()))
 						.queue();
 			}
-		}, "legacy-import").start());
+		}));
 	}
 
 	private void status(SlashCommandInteractionEvent event) {

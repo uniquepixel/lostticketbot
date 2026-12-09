@@ -39,14 +39,16 @@ public class AdoptCommand extends ListenerAdapter {
 		final boolean nurVorschau = "vorschau".equals(event.getSubcommandName());
 		final Guild guild = event.getGuild();
 
-		event.deferReply(true).queue(hook -> new Thread(() -> {
+		event.deferReply(true).queue(hook -> util.Hintergrund.starte("adoption",
+				text -> hook.editOriginalEmbeds(MessageUtil.error(text)).queue(),
+				() -> {
 			try {
 				lauf(guild, hook, nurVorschau);
 			} catch (final RuntimeException e) {
 				System.err.println("Uebernahme fehlgeschlagen: " + e);
 				hook.editOriginalEmbeds(MessageUtil.error("Abgebrochen: " + e.getMessage())).queue();
 			}
-		}, "adoption").start());
+		}));
 	}
 
 	private void lauf(Guild guild, InteractionHook hook, boolean nurVorschau) {

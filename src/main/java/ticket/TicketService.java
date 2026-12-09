@@ -403,7 +403,13 @@ public final class TicketService {
 		// Laufende Anhang-Spiegelungen vor der Sperre abwarten: die Sperren
 		// sind gestreift, und wer zufaellig denselben Streifen trifft (etwa
 		// beim Oeffnen), soll nicht bis zu anderthalb Minuten mitwarten.
-		transcript.TranscriptRecorder.warteAufSpiegel(ticket.id(), TranscriptArchiver.SPIEGEL_WARTEN_MS);
+		// Laeuft die Spiegelung nach der Frist immer noch, gleich abbrechen:
+		// archive() wartete sonst ein zweites Mal — dann unter der Sperre
+		// (Zweitpruefung 09.12.2026).
+		if (!transcript.TranscriptRecorder.warteAufSpiegel(ticket.id(), TranscriptArchiver.SPIEGEL_WARTEN_MS)) {
+			throw new VerlaufNichtGesichert("Die Anhänge dieses Tickets werden noch gesichert, "
+					+ "deshalb bleibt der Kanal vorerst stehen. Bitte in ein paar Minuten noch einmal versuchen.");
+		}
 		// Unter derselben Sperre wie close(): zwei Klicks auf "Ja, löschen"
 		// archivierten sonst beide, schrieben zwei Log-Einträge, und der
 		// zweite scheiterte am schon gelöschten Kanal (Review 09.12.2026).

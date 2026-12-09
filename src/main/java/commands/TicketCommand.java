@@ -188,7 +188,9 @@ public class TicketCommand extends ListenerAdapter {
 		}
 		final Guild guild = event.getGuild();
 
-		event.deferReply().queue(hook -> new Thread(() -> {
+		event.deferReply().queue(hook -> util.Hintergrund.starte("ticket-reopen-" + ticket.id(),
+				text -> hook.editOriginalEmbeds(MessageUtil.error(text)).queue(),
+				() -> {
 			try {
 				TicketService.reopen(guild, ticket, panel.get());
 				hook.editOriginalEmbeds(MessageUtil.embed(null,
@@ -197,7 +199,7 @@ public class TicketCommand extends ListenerAdapter {
 				hook.editOriginalEmbeds(MessageUtil.error(
 						"Wiedereröffnen fehlgeschlagen: " + e.getMessage())).queue();
 			}
-		}, "ticket-reopen-" + ticket.id()).start());
+		}));
 	}
 
 	/**

@@ -40,7 +40,9 @@ public class TranscriptCommand extends ListenerAdapter {
 		}
 		final Guild guild = event.getGuild();
 
-		event.deferReply(true).queue(hook -> new Thread(() -> {
+		event.deferReply(true).queue(hook -> util.Hintergrund.starte("transcript",
+				text -> hook.editOriginalEmbeds(MessageUtil.error(text)).queue(),
+				() -> {
 			try {
 				switch (String.valueOf(event.getSubcommandName())) {
 					case "hier" -> hier(event, hook, guild);
@@ -54,7 +56,7 @@ public class TranscriptCommand extends ListenerAdapter {
 				hook.editOriginalEmbeds(MessageUtil.error(
 						"Das Transcript konnte nicht erzeugt werden: " + e.getMessage())).queue();
 			}
-		}, "transcript").start());
+		}));
 	}
 
 	private void hier(SlashCommandInteractionEvent event, InteractionHook hook, Guild guild) {
