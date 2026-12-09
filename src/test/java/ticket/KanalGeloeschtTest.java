@@ -113,13 +113,11 @@ class KanalGeloeschtTest {
 		if (!verfuegbar) {
 			return;
 		}
-		for (final String id : angelegteKanaele) {
-			final TextChannel kanal = guild.getTextChannelById(id);
-			if (kanal != null) {
-				kanal.delete().complete();
-			}
-		}
+		// Erst die Zeilen, dann die Kanaele (TestAufraeumen).
 		Database.update("DELETE FROM tickets WHERE panel_id = ?", panelId);
+		for (final String id : angelegteKanaele) {
+			TestAufraeumen.ticketKanal(guild, id);
+		}
 		Database.update("DELETE FROM panel_roles WHERE panel_id = ?", panelId);
 		Database.update("DELETE FROM panels WHERE id = ?", panelId);
 		transcript.TranscriptArchiver.setzeStorageFuerTests(null);

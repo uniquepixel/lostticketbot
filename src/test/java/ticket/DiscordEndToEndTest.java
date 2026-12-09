@@ -107,13 +107,9 @@ class DiscordEndToEndTest {
 		if (!verfuegbar) {
 			return;
 		}
-		if (kanalId != null) {
-			final TextChannel kanal = guild.getTextChannelById(kanalId);
-			if (kanal != null) {
-				kanal.delete().complete();
-			}
-			TicketDao.byChannel(kanalId).ifPresent(t -> Database.update("DELETE FROM tickets WHERE id = ?", t.id()));
-		}
+		// Erst die Zeile, dann der Kanal — sonst archiviert der laufende Bot
+		// das Test-Ticket als "von Hand geloescht" (TestAufraeumen).
+		TestAufraeumen.ticketKanal(guild, kanalId);
 		transcript.TranscriptArchiver.setzeStorageFuerTests(null);
 		if (logKanal != null) {
 			logKanal.delete().complete();
@@ -124,6 +120,10 @@ class DiscordEndToEndTest {
 		if (kategorie != null) {
 			kategorie.delete().complete();
 		}
+		// Die Zeile des Loesch-Tests (Status 'deleted', Kanal laengst weg) blieb
+		// bisher stehen und verlor mit dem Panel ihre panel_id — je Lauf eine
+		// Leiche mehr auf dem Testserver. Kein Kanal mehr dazu, also gefahrlos.
+		Database.update("DELETE FROM tickets WHERE panel_id = ?", panelId);
 		Database.update("DELETE FROM panel_roles WHERE panel_id = ?", panelId);
 		Database.update("DELETE FROM panels WHERE id = ?", panelId);
 		Database.shutdown();
@@ -393,11 +393,8 @@ class DiscordEndToEndTest {
 			assertEquals("e2e-closed-0999", guild.getTextChannelById(kanal.getId()).getName(),
 					"Auch der Kanal muss umbenannt worden sein");
 		} finally {
-			final TextChannel aufraeumen = guild.getTextChannelById(kanal.getId());
-			if (aufraeumen != null) {
-				aufraeumen.delete().complete();
-			}
 			Database.update("DELETE FROM tickets WHERE id = ?", id);
+			TestAufraeumen.ticketKanal(guild, kanal.getId());
 		}
 	}
 
@@ -410,9 +407,7 @@ class DiscordEndToEndTest {
 		assertTrue(result.ok(), () -> "Das Limit haengt: " + result.error());
 
 		// Aufraeumen: dieser Kanal gehoert nicht zum Rest des Tests.
-		final Optional<Ticket> neu = TicketDao.byChannel(result.channel().getId());
-		result.channel().delete().complete();
-		neu.ifPresent(t -> Database.update("DELETE FROM tickets WHERE id = ?", t.id()));
+		TestAufraeumen.ticketKanal(result.channel());
 	}
 
 	@Test
@@ -462,12 +457,7 @@ class DiscordEndToEndTest {
 		} finally {
 			pool.shutdownNow();
 			for (final TextChannel k : angelegt) {
-				final Optional<Ticket> t = TicketDao.byChannel(k.getId());
-				final TextChannel noch = guild.getTextChannelById(k.getId());
-				if (noch != null) {
-					noch.delete().complete();
-				}
-				t.ifPresent(x -> Database.update("DELETE FROM tickets WHERE id = ?", x.id()));
+				TestAufraeumen.ticketKanal(guild, k.getId());
 			}
 		}
 	}

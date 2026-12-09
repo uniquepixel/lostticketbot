@@ -186,7 +186,8 @@ class VerlaufNachholenTest {
 			final String html = HtmlRenderer.embedHtml(Einbettungen.lesen(embedsJson(ticketId, embed.getId())).get(0));
 			org.junit.jupiter.api.Assertions.assertTrue(html.contains("Rathaus 17"));
 		} finally {
-			eigener.delete().complete();
+			// Erst die Zeile, dann der Kanal (TestAufraeumen).
+			ticket.TestAufraeumen.ticketKanal(eigener);
 		}
 	}
 
