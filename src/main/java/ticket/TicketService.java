@@ -406,9 +406,32 @@ public final class TicketService {
 		// Laeuft die Spiegelung nach der Frist immer noch, gleich abbrechen:
 		// archive() wartete sonst ein zweites Mal — dann unter der Sperre
 		// (Zweitpruefung 09.12.2026).
+		//
+		// Davor: den noch stehenden Kanal samt Threads gegen die Datenbank
+		// abgleichen und gescheiterte Anhaenge nachspiegeln. Das Archiv entsteht
+		// allein aus der Datenbank — was dort fehlte, fiel bis 10.12.2026 mit
+		// dem Kanal, obwohl Discord es noch hatte (Lauf archiv).
+		final TextChannel kanal = guild.getTextChannelById(ticket.channelId());
+		if (kanal != null && ticket.status() != Ticket.Status.DELETED) {
+			try {
+				transcript.TranscriptRecorder.sichereVorDemLoeschen(kanal, ticket,
+						TranscriptArchiver.SPIEGEL_WARTEN_MS);
+			} catch (final RuntimeException e) {
+				System.err.println("Ticket " + ticket.channelName() + " (id " + ticket.id()
+						+ "): Verlauf vor dem Löschen nicht vollständig lesbar: " + e);
+				throw new VerlaufNichtGesichert("Der Verlauf des Kanals konnte nicht vollständig gelesen "
+						+ "werden, deshalb bleibt der Kanal stehen. Bitte in ein paar Minuten noch einmal versuchen.");
+			}
+		}
 		if (!transcript.TranscriptRecorder.warteAufSpiegel(ticket.id(), TranscriptArchiver.SPIEGEL_WARTEN_MS)) {
 			throw new VerlaufNichtGesichert("Die Anhänge dieses Tickets werden noch gesichert, "
 					+ "deshalb bleibt der Kanal vorerst stehen. Bitte in ein paar Minuten noch einmal versuchen.");
+		}
+		final int gescheitert = transcript.TranscriptRecorder.spiegelFehler(ticket.id());
+		if (kanal != null && gescheitert > 0) {
+			throw new VerlaufNichtGesichert(gescheitert + (gescheitert == 1 ? " Anhang konnte" : " Anhänge konnten")
+					+ " nicht ins Archiv gespiegelt werden, deshalb bleibt der Kanal stehen. "
+					+ "Bitte in ein paar Minuten noch einmal versuchen.");
 		}
 		// Unter derselben Sperre wie close(): zwei Klicks auf "Ja, löschen"
 		// archivierten sonst beide, schrieben zwei Log-Einträge, und der

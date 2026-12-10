@@ -196,6 +196,38 @@ CREATE TABLE IF NOT EXISTS ticket_attachments (
     stored_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Nachrichten aus Discord-Threads eines Ticketkanals (seit 10.12.2026). Der
+-- Thread faellt mit seinem Kanal; ohne diese Spalten lagen seine Nachrichten nie
+-- in der Datenbank und damit nie im Archiv. NULL = im Ticketkanal selbst.
+ALTER TABLE ticket_messages ADD COLUMN IF NOT EXISTS thread_id   TEXT;
+ALTER TABLE ticket_messages ADD COLUMN IF NOT EXISTS thread_name TEXT;
+
+-- Wann die Zeile in die Datenbank kam (seit 10.12.2026). Nachgetragene
+-- Nachrichten (Abgleich beim Start, vor dem Loeschen) haben ein altes sent_at;
+-- ohne diese Spalte galt ein Archiv trotz ihnen als aktuell. Bewusst erst ohne
+-- Vorgabe angelegt und die Vorgabe danach gesetzt: so bleiben alte Zeilen NULL,
+-- statt alle mit "jetzt" jedes vorhandene Archiv fuer veraltet zu erklaeren.
+ALTER TABLE ticket_messages ADD COLUMN IF NOT EXISTS erfasst_at TIMESTAMP;
+ALTER TABLE ticket_messages ALTER COLUMN erfasst_at SET DEFAULT CURRENT_TIMESTAMP;
+
+-- Anhaenge, die sich nie in den Storage-Kanal spiegeln lassen, weil sie groesser
+-- sind, als der Storage-Server annimmt (seit 10.12.2026). Mit Nitro laden
+-- Mitglieder bis 500 MB hoch, der Storage nimmt je nach Boost 10-100 MB. Hier
+-- steht wenigstens, DASS es die Datei gab — das Archiv fuehrt sie als
+-- "nicht_gesichert", statt still zu schweigen. Voruebergehend gescheiterte
+-- Spiegelungen stehen NICHT hier: die versucht das Loeschen erneut.
+CREATE TABLE IF NOT EXISTS ticket_anhang_luecken (
+    id                 BIGSERIAL PRIMARY KEY,
+    ticket_id          BIGINT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    ticket_message_id  BIGINT REFERENCES ticket_messages(id) ON DELETE CASCADE,
+    attachment_id      TEXT   NOT NULL,
+    filename           TEXT   NOT NULL,
+    size_bytes         BIGINT,
+    grund              TEXT   NOT NULL,
+    erfasst_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (ticket_id, attachment_id)
+);
+
 COMMENT ON TABLE ticket_attachments IS
     'Zeiger in den Discord-Storage-Kanal. Originaldateien werden unverändert übernommen — kein Transcoding, weil Speicher unbegrenzt und gratis ist und eine Bildpipeline nur ein Problem löst, das es nicht gibt.';
 

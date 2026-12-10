@@ -21,6 +21,8 @@ import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.Message.Attachment;
 import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
+import net.dv8tion.jda.api.entities.channel.concrete.ThreadChannel;
+import net.dv8tion.jda.api.entities.channel.middleman.MessageChannel;
 import net.dv8tion.jda.api.events.message.MessageDeleteEvent;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
 import net.dv8tion.jda.api.events.message.MessageUpdateEvent;
@@ -71,11 +73,27 @@ public class TranscriptRecorder extends ListenerAdapter {
 		if (!event.isFromGuild()) {
 			return;
 		}
-		final Optional<Ticket> ticket = TicketDao.byChannel(event.getChannel().getId());
+		final Optional<Ticket> ticket = ticketZu(event.getChannel());
 		if (ticket.isEmpty()) {
 			return;
 		}
 		erfasse(ticket.get().id(), event.getMessage());
+	}
+
+	/**
+	 * Das Ticket zu einem Kanal — auch fuer einen Thread im Ticketkanal.
+	 *
+	 * Bis 10.12.2026 zaehlte nur der Ticketkanal selbst. Ein Thread darin hat
+	 * eine eigene Kanal-ID; seine Nachrichten kamen nie in die Datenbank und
+	 * verschwanden mit dem Kanal, ohne je im Archiv zu liegen. Discord laesst
+	 * jeden Threads anlegen, der im Kanal schreiben darf, sofern der Server es
+	 * nicht ausdruecklich verbietet.
+	 */
+	static Optional<Ticket> ticketZu(MessageChannel kanal) {
+		if (kanal instanceof ThreadChannel thread) {
+			return TicketDao.byChannel(thread.getParentChannel().getId());
+		}
+		return TicketDao.byChannel(kanal.getId());
 	}
 
 	/**
@@ -84,12 +102,21 @@ public class TranscriptRecorder extends ListenerAdapter {
 	 * @return true, wenn die Nachricht neu war
 	 */
 	boolean erfasse(long ticketId, Message message) {
+		return erfasse(ticketId, message, false);
+	}
+
+	/**
+	 * @param streng vor dem Loeschen: ein Schreibfehler wirft, statt nur
+	 *               geloggt zu werden — sonst fiele der Kanal ohne die Nachricht
+	 */
+	boolean erfasse(long ticketId, Message message, boolean streng) {
 		final long rowId;
 		try {
 			rowId = Database.insertIgnoringConflict(
 					"INSERT INTO ticket_messages "
-							+ "(ticket_id, message_id, author_id, author_name, author_bot, content, embeds_json, sent_at) "
-							+ "VALUES (?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?) "
+							+ "(ticket_id, message_id, author_id, author_name, author_bot, content, embeds_json, sent_at, "
+							+ "thread_id, thread_name) "
+							+ "VALUES (?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, ?, ?) "
 							+ "ON CONFLICT (ticket_id, message_id) DO NOTHING",
 					ticketId,
 					message.getId(),
@@ -98,9 +125,14 @@ public class TranscriptRecorder extends ListenerAdapter {
 					message.getAuthor().isBot(),
 					message.getContentRaw(),
 					embedsVon(message),
-					java.sql.Timestamp.from(message.getTimeCreated().toInstant()));
+					java.sql.Timestamp.from(message.getTimeCreated().toInstant()),
+					message.getChannel() instanceof ThreadChannel t ? t.getId() : null,
+					message.getChannel() instanceof ThreadChannel t ? t.getName() : null);
 		} catch (final RuntimeException e) {
 			System.err.println("Transcript-Zeile konnte nicht geschrieben werden: " + e.getMessage());
+			if (streng) {
+				throw e;
+			}
 			return false;
 		}
 
@@ -112,28 +144,32 @@ public class TranscriptRecorder extends ListenerAdapter {
 			return false;
 		}
 
-		final int attachmentCount = message.getAttachments().size();
-		if (attachmentCount > 0) {
-			System.out.println("Ticket " + ticketId + ": " + attachmentCount
-					+ " Anhang/Anhaenge werden gespiegelt.");
-			// execute() statt submit(): submit() faengt jede Ausnahme im Future
-			// ab, und wenn niemand den abfragt, verschwindet der Fehler spurlos.
-			// Genau das hat den ersten fehlgeschlagenen Spiegelversuch verborgen.
-			spiegelBeginnt(ticketId);
-			try {
-				MIRROR.execute(() -> {
-					try {
-						mirrorAttachments(ticketId, rowId, message.getAttachments());
-					} finally {
-						spiegelEndet(ticketId);
-					}
-				});
-			} catch (final RuntimeException e) {
-				spiegelEndet(ticketId);
-				throw e;
-			}
-		}
+		spiegelnAnstossen(ticketId, rowId, message.getAttachments());
 		return true;
+	}
+
+	private void spiegelnAnstossen(long ticketId, long rowId, List<Attachment> anhaenge) {
+		if (anhaenge.isEmpty()) {
+			return;
+		}
+		System.out.println("Ticket " + ticketId + ": " + anhaenge.size()
+				+ " Anhang/Anhaenge werden gespiegelt.");
+		// execute() statt submit(): submit() faengt jede Ausnahme im Future
+		// ab, und wenn niemand den abfragt, verschwindet der Fehler spurlos.
+		// Genau das hat den ersten fehlgeschlagenen Spiegelversuch verborgen.
+		spiegelBeginnt(ticketId);
+		try {
+			MIRROR.execute(() -> {
+				try {
+					mirrorAttachments(ticketId, rowId, anhaenge);
+				} finally {
+					spiegelEndet(ticketId);
+				}
+			});
+		} catch (final RuntimeException e) {
+			spiegelEndet(ticketId);
+			throw e;
+		}
 	}
 
 	// -----------------------------------------------------------------------
@@ -196,59 +232,7 @@ public class TranscriptRecorder extends ListenerAdapter {
 				continue;
 			}
 			try {
-				final Set<String> bekannt = new HashSet<>(Database.query(
-						"SELECT message_id FROM ticket_messages WHERE ticket_id = ?",
-						rs -> rs.getString(1), ticket.id()));
-				// Erfasste Zeilen, an denen noch etwas nachzuziehen sein koennte:
-				// ohne Embeds (vor dem 20.11.2026 wurden keine mitgeschrieben)
-				// oder als bearbeitet gefuehrt (bis dahin auch nach einer blossen
-				// Linkvorschau).
-				final Set<String> ohneEmbeds = new HashSet<>(Database.query(
-						"SELECT message_id FROM ticket_messages WHERE ticket_id = ? AND embeds_json IS NULL",
-						rs -> rs.getString(1), ticket.id()));
-				final Set<String> alsBearbeitet = new HashSet<>(Database.query(
-						"SELECT message_id FROM ticket_messages WHERE ticket_id = ? AND edited_at IS NOT NULL",
-						rs -> rs.getString(1), ticket.id()));
-				final List<Message> fehlend = new ArrayList<>();
-				int ergaenzt = 0;
-				for (final Message message : kanal.getIterableHistory()) {
-					if (!bekannt.contains(message.getId())) {
-						fehlend.add(message);
-						continue;
-					}
-					if (ohneEmbeds.contains(message.getId())) {
-						final String embeds = embedsVon(message);
-						if (embeds != null) {
-							ergaenzt += Database.update(
-									"UPDATE ticket_messages SET embeds_json = CAST(? AS jsonb) "
-											+ "WHERE ticket_id = ? AND message_id = ? AND embeds_json IS NULL",
-									embeds, ticket.id(), message.getId());
-						}
-					}
-					if (alsBearbeitet.contains(message.getId()) && !message.isEdited()) {
-						Database.update(
-								"UPDATE ticket_messages SET edited_at = NULL WHERE ticket_id = ? AND message_id = ?",
-								ticket.id(), message.getId());
-					}
-				}
-				if (ergaenzt > 0) {
-					System.out.println("Ticket " + ticket.id() + " (" + ticket.channelName() + "): bei "
-							+ ergaenzt + " Nachricht(en) die Embeds ergänzt.");
-				}
-				// Der Verlauf kommt neueste zuerst; eingetragen wird in der
-				// Reihenfolge, in der geschrieben wurde.
-				Collections.reverse(fehlend);
-				int neu = 0;
-				for (final Message message : fehlend) {
-					if (erfasse(ticket.id(), message)) {
-						neu++;
-					}
-				}
-				if (neu > 0) {
-					System.out.println("Ticket " + ticket.id() + " (" + ticket.channelName() + "): "
-							+ neu + " Nachricht(en) nachgetragen, die der Bot nicht mitbekommen hatte.");
-				}
-				gesamt += neu;
+				gesamt += nachholenTicket(ticket, kanal, false);
 			} catch (final RuntimeException e) {
 				System.err.println("Verlauf von Ticket " + ticket.id() + " nicht nachholbar: " + e);
 			}
@@ -256,9 +240,211 @@ public class TranscriptRecorder extends ListenerAdapter {
 		return gesamt;
 	}
 
+	/**
+	 * Gleicht ein Ticket gegen seinen Kanal ab, solange es ihn noch gibt —
+	 * samt aller Threads darin, offener wie archivierter.
+	 *
+	 * Neben fehlenden Nachrichten werden auch Anhaenge nachgespiegelt, deren
+	 * Spiegelung damals gescheitert ist: im noch stehenden Kanal liefert
+	 * Discord eine frische signierte Adresse, nach dem Loeschen gibt es keine
+	 * mehr.
+	 *
+	 * Wirft, wenn der Kanal oder einer seiner Threads nicht lesbar ist — wer
+	 * vor dem Loeschen abgleicht, muss das wissen.
+	 *
+	 * @return Zahl der nachgetragenen Nachrichten
+	 */
+	int nachholenTicket(Ticket ticket, TextChannel kanal, boolean streng) {
+		final Set<String> bekannt = new HashSet<>(Database.query(
+				"SELECT message_id FROM ticket_messages WHERE ticket_id = ?",
+				rs -> rs.getString(1), ticket.id()));
+		// Erfasste Zeilen, an denen noch etwas nachzuziehen sein koennte:
+		// ohne Embeds (vor dem 20.11.2026 wurden keine mitgeschrieben)
+		// oder als bearbeitet gefuehrt (bis dahin auch nach einer blossen
+		// Linkvorschau).
+		final Set<String> ohneEmbeds = new HashSet<>(Database.query(
+				"SELECT message_id FROM ticket_messages WHERE ticket_id = ? AND embeds_json IS NULL",
+				rs -> rs.getString(1), ticket.id()));
+		final Set<String> alsBearbeitet = new HashSet<>(Database.query(
+				"SELECT message_id FROM ticket_messages WHERE ticket_id = ? AND edited_at IS NOT NULL",
+				rs -> rs.getString(1), ticket.id()));
+
+		final List<MessageChannel> quellen = new ArrayList<>();
+		quellen.add(kanal);
+		quellen.addAll(threadsVon(kanal));
+
+		final List<Message> fehlend = new ArrayList<>();
+		final List<Message> mitAnhang = new ArrayList<>();
+		int ergaenzt = 0;
+		for (final MessageChannel quelle : quellen) {
+			final List<Message> fehlendHier = new ArrayList<>();
+			// forEachRemaining statt for-each: liest seitenweise synchron und
+			// wirft, wenn Discord eine Seite verweigert — ein stiller Abbruch
+			// waere vor dem Loeschen genau der Fehler, den es zu verhindern gilt.
+			final List<Message> verlauf = new ArrayList<>();
+			quelle.getIterableHistory().forEachRemaining(m -> {
+				verlauf.add(m);
+				return true;
+			});
+			for (final Message message : verlauf) {
+				if (!bekannt.contains(message.getId())) {
+					fehlendHier.add(message);
+					continue;
+				}
+				if (!message.getAttachments().isEmpty()) {
+					mitAnhang.add(message);
+				}
+				if (ohneEmbeds.contains(message.getId())) {
+					final String embeds = embedsVon(message);
+					if (embeds != null) {
+						ergaenzt += Database.update(
+								"UPDATE ticket_messages SET embeds_json = CAST(? AS jsonb) "
+										+ "WHERE ticket_id = ? AND message_id = ? AND embeds_json IS NULL",
+								embeds, ticket.id(), message.getId());
+					}
+				}
+				if (alsBearbeitet.contains(message.getId()) && !message.isEdited()) {
+					Database.update(
+							"UPDATE ticket_messages SET edited_at = NULL WHERE ticket_id = ? AND message_id = ?",
+							ticket.id(), message.getId());
+				}
+			}
+			// Der Verlauf kommt neueste zuerst; eingetragen wird in der
+			// Reihenfolge, in der geschrieben wurde.
+			Collections.reverse(fehlendHier);
+			fehlend.addAll(fehlendHier);
+		}
+		if (ergaenzt > 0) {
+			System.out.println("Ticket " + ticket.id() + " (" + ticket.channelName() + "): bei "
+					+ ergaenzt + " Nachricht(en) die Embeds ergänzt.");
+		}
+		int neu = 0;
+		for (final Message message : fehlend) {
+			if (erfasse(ticket.id(), message, streng)) {
+				neu++;
+			}
+		}
+		if (neu > 0) {
+			System.out.println("Ticket " + ticket.id() + " (" + ticket.channelName() + "): "
+					+ neu + " Nachricht(en) nachgetragen, die der Bot nicht mitbekommen hatte.");
+		}
+		final int nachgespiegelt = anhaengeNachspiegeln(ticket.id(), mitAnhang);
+		if (nachgespiegelt > 0) {
+			System.out.println("Ticket " + ticket.id() + " (" + ticket.channelName() + "): "
+					+ nachgespiegelt + " Anhang/Anhänge erneut zum Spiegeln angestoßen.");
+		}
+		return neu;
+	}
+
+	/**
+	 * Alle Threads eines Ticketkanals: offene aus dem Cache, archivierte per
+	 * Abfrage (oeffentliche und private — der Bot hat Administrator).
+	 */
+	static List<ThreadChannel> threadsVon(TextChannel kanal) {
+		final java.util.Map<String, ThreadChannel> threads = new java.util.LinkedHashMap<>();
+		for (final ThreadChannel t : kanal.getThreadChannels()) {
+			threads.put(t.getId(), t);
+		}
+		kanal.retrieveArchivedPublicThreadChannels().forEachRemaining(t -> {
+			threads.putIfAbsent(t.getId(), t);
+			return true;
+		});
+		kanal.retrieveArchivedPrivateThreadChannels().forEachRemaining(t -> {
+			threads.putIfAbsent(t.getId(), t);
+			return true;
+		});
+		return new ArrayList<>(threads.values());
+	}
+
+	/**
+	 * Stoesst die Spiegelung fuer Anhaenge erfasster Nachrichten an, die weder
+	 * im Storage liegen noch als zu gross vermerkt sind.
+	 *
+	 * Zugeordnet wird ueber den Dateinamen je Nachricht (die Storage-Zeile
+	 * kennt die Original-ID nicht): zwei gleichnamige Dateien zaehlen doppelt.
+	 */
+	private int anhaengeNachspiegeln(long ticketId, List<Message> nachrichten) {
+		int angestossen = 0;
+		for (final Message message : nachrichten) {
+			final Optional<Long> rowId = Database.queryOne(
+					"SELECT id FROM ticket_messages WHERE ticket_id = ? AND message_id = ?",
+					rs -> rs.getLong(1), ticketId, message.getId());
+			if (rowId.isEmpty()) {
+				continue;
+			}
+			final List<String> gespiegelt = new ArrayList<>(Database.query(
+					"SELECT filename FROM ticket_attachments WHERE ticket_message_id = ?",
+					rs -> rs.getString(1), rowId.get()));
+			final Set<String> zuGross = new HashSet<>(Database.query(
+					"SELECT attachment_id FROM ticket_anhang_luecken WHERE ticket_message_id = ? "
+							+ "AND grund LIKE 'zu groß%'",
+					rs -> rs.getString(1), rowId.get()));
+			final List<Attachment> offen = new ArrayList<>();
+			for (final Attachment a : message.getAttachments()) {
+				if (zuGross.contains(a.getId())) {
+					continue;
+				}
+				if (!gespiegelt.remove(a.getFileName())) {
+					offen.add(a);
+				}
+			}
+			if (!offen.isEmpty()) {
+				spiegelnAnstossen(ticketId, rowId.get(), offen);
+				angestossen += offen.size();
+			}
+		}
+		return angestossen;
+	}
+
+	// -----------------------------------------------------------------------
+	// Vor dem Loeschen
+	// -----------------------------------------------------------------------
+
+	/** Der Recorder haelt keinen Zustand je Instanz; eine eigene reicht. */
+	private static final TranscriptRecorder FUER_LOESCHEN = new TranscriptRecorder();
+
+	/**
+	 * Zieht vor dem Loeschen alles aus dem Kanal nach, was die Datenbank nicht
+	 * kennt, und spiegelt fehlende Anhaenge — solange die Quelle noch steht.
+	 *
+	 * Anlass (Lauf archiv, 10.12.2026): das Archiv wird allein aus der
+	 * Datenbank gebaut. Was dort fehlte — ein verpasstes Event, ein
+	 * DB-Aussetzer beim Mitschreiben ("Transcript-Zeile konnte nicht
+	 * geschrieben werden"), eine gescheiterte Spiegelung, jede Nachricht in
+	 * einem Thread —, fiel bisher mit dem Kanal, obwohl Discord es bis zur
+	 * letzten Sekunde noch hatte.
+	 *
+	 * Danach wartet der Aufrufer auf die Spiegelungen und fragt
+	 * {@link #spiegelFehler(long)}.
+	 *
+	 * @throws RuntimeException wenn der Kanal nicht vollstaendig lesbar ist
+	 */
+	public static void sichereVorDemLoeschen(TextChannel kanal, Ticket ticket, long maxWartenMs) {
+		// Je Ticket nur ein Abgleich zugleich (Doppelklick): zwei parallele
+		// haetten dieselben offenen Anhaenge doppelt gespiegelt, und der
+		// zweite setzte den Fehlerzaehler des ersten zurueck (Zweitpruefung
+		// 10.12.2026).
+		synchronized (ABGLEICH_SPERREN.computeIfAbsent(ticket.id(), k -> new Object())) {
+			// Erst laufende Spiegelungen abwarten: deren Zeile steht noch
+			// nicht in ticket_attachments, der Abgleich hielte sie sonst fuer
+			// offen und stiesse sie ein zweites Mal an.
+			if (!warteAufSpiegel(ticket.id(), maxWartenMs)) {
+				throw new IllegalStateException("Anhänge werden noch gespiegelt");
+			}
+			SPIEGEL_FEHLER.remove(ticket.id());
+			FUER_LOESCHEN.nachholenTicket(ticket, kanal, true);
+			if (!warteAufSpiegel(ticket.id(), maxWartenMs)) {
+				throw new IllegalStateException("Anhänge werden noch gespiegelt");
+			}
+		}
+	}
+
+	private static final java.util.Map<Long, Object> ABGLEICH_SPERREN =
+			new java.util.concurrent.ConcurrentHashMap<>();
+
 	@Override
 	public void onMessageUpdate(@Nonnull MessageUpdateEvent event) {
-		if (!event.isFromGuild() || TicketDao.byChannel(event.getChannel().getId()).isEmpty()) {
+		if (!event.isFromGuild() || ticketZu(event.getChannel()).isEmpty()) {
 			return;
 		}
 		aktualisiere(event.getMessage());
@@ -293,7 +479,7 @@ public class TranscriptRecorder extends ListenerAdapter {
 
 	@Override
 	public void onMessageDelete(@Nonnull MessageDeleteEvent event) {
-		if (!event.isFromGuild() || TicketDao.byChannel(event.getChannel().getId()).isEmpty()) {
+		if (!event.isFromGuild() || ticketZu(event.getChannel()).isEmpty()) {
 			return;
 		}
 		// Der Inhalt bleibt stehen, nur der Zeitpunkt der Loeschung kommt dazu.
@@ -310,19 +496,27 @@ public class TranscriptRecorder extends ListenerAdapter {
 	 * nicht gibt - und dabei Qualitaet kosten und eine Abhaengigkeit einbringen.
 	 */
 	private void mirrorAttachments(long ticketId, long messageRowId, List<Attachment> attachments) {
-		final String storageChannelId = Bot.storageChannelId();
-		if (storageChannelId == null || storageChannelId.isBlank()) {
-			System.err.println("Kein Storage-Kanal gesetzt - " + attachments.size()
-					+ " Anhang/Anhaenge aus Ticket " + ticketId + " werden nicht gesichert.");
-			return;
-		}
-		final TextChannel storage = Bot.jda().getTextChannelById(storageChannelId);
+		final TextChannel storage = TranscriptArchiver.storageKanal();
 		if (storage == null) {
-			System.err.println("Storage-Kanal " + storageChannelId + " nicht erreichbar.");
+			System.err.println("Kein Storage-Kanal erreichbar - " + attachments.size()
+					+ " Anhang/Anhaenge aus Ticket " + ticketId + " werden nicht gesichert.");
+			spiegelFehlgeschlagen(ticketId, attachments.size());
+			for (final Attachment a : attachments) {
+				vermerkeLuecke(ticketId, messageRowId, a, "Spiegeln gescheitert: kein Storage-Kanal erreichbar");
+			}
 			return;
 		}
+		final long grenze = grenzeFuerTests > 0 ? grenzeFuerTests : storage.getGuild().getMaxFileSize();
 
 		for (final Attachment attachment : attachments) {
+			// Groesser, als der Storage-Server annimmt: kein Versuch kann das
+			// je schaffen. Vermerken statt dreimal 35 s zu wiederholen, damit
+			// das Archiv wenigstens sagt, dass es die Datei gab — und das
+			// Loeschen nicht ewig an ihr haengt.
+			if (grenze > 0 && attachment.getSize() > grenze) {
+				vermerkeZuGross(ticketId, messageRowId, attachment, grenze);
+				continue;
+			}
 			try {
 				// Herunterladen und Hochladen zusammen wiederholen: ein Aussetzer
 				// mittendrin laesst sonst einen halb gelesenen Strom zurueck. Die
@@ -344,6 +538,8 @@ public class TranscriptRecorder extends ListenerAdapter {
 						: stored.getAttachments().get(0);
 				if (storedAttachment == null) {
 					System.err.println("Anhang " + attachment.getFileName() + " kam im Storage nicht an.");
+					spiegelFehlgeschlagen(ticketId, 1);
+					vermerkeLuecke(ticketId, messageRowId, attachment, "Spiegeln gescheitert: kam im Storage nicht an");
 					continue;
 				}
 
@@ -353,13 +549,71 @@ public class TranscriptRecorder extends ListenerAdapter {
 								+ "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 						ticketId, messageRowId, attachment.getFileName(), attachment.getContentType(),
 						(long) attachment.getSize(), storage.getId(), stored.getId(), storedAttachment.getId());
+				// Ein frueherer Fehlschlag ist damit erledigt.
+				Database.update("DELETE FROM ticket_anhang_luecken WHERE ticket_id = ? AND attachment_id = ?",
+						ticketId, attachment.getId());
 			} catch (final Exception e) {
 				// Ein verlorener Anhang darf den Ticketbetrieb nicht stoeren -
-				// laut loggen, weitermachen.
+				// laut loggen, weitermachen. Vor dem Loeschen versucht es
+				// sichereVorDemLoeschen erneut, solange der Kanal noch steht.
 				System.err.println("Anhang '" + attachment.getFileName() + "' aus Ticket " + ticketId
 						+ " konnte nicht gesichert werden: " + e);
+				spiegelFehlgeschlagen(ticketId, 1);
+				// Vermerken: loescht jemand den Kanal von Hand, bevor es ein
+				// zweiter Versuch schafft, nennt das Archiv die Datei wenigstens
+				// (Zweitpruefung 10.12.2026) — vorher verschwand sie still.
+				vermerkeLuecke(ticketId, messageRowId, attachment, "Spiegeln gescheitert: " + e);
 			}
 		}
+	}
+
+	/** Nur fuer Tests: eine kleinere Uploadgrenze des Storage-Servers (0 = die echte). */
+	static volatile long grenzeFuerTests;
+
+	private static void vermerkeZuGross(long ticketId, long messageRowId, Attachment a, long grenze) {
+		final String grund = "zu groß für den Storage-Kanal (" + (a.getSize() / 1_048_576) + " MB, Grenze "
+				+ (grenze / 1_048_576) + " MB)";
+		System.err.println("Anhang '" + a.getFileName() + "' aus Ticket " + ticketId + ": " + grund
+				+ " — nicht gespiegelt, im Archiv als nicht gesichert vermerkt.");
+		vermerkeLuecke(ticketId, messageRowId, a, grund);
+	}
+
+	/** "zu groß …" gilt als endgueltig, alles andere versucht der naechste Abgleich erneut. */
+	private static void vermerkeLuecke(long ticketId, long messageRowId, Attachment a, String grund) {
+		try {
+			Database.update(
+					"INSERT INTO ticket_anhang_luecken (ticket_id, ticket_message_id, attachment_id, filename, "
+							+ "size_bytes, grund) VALUES (?, ?, ?, ?, ?, ?) "
+							+ "ON CONFLICT (ticket_id, attachment_id) DO UPDATE SET grund = EXCLUDED.grund",
+					ticketId, messageRowId, a.getId(), a.getFileName(), (long) a.getSize(),
+					grund.length() > 300 ? grund.substring(0, 300) : grund);
+		} catch (final RuntimeException e) {
+			System.err.println("Vermerk zu Anhang '" + a.getFileName() + "' nicht geschrieben: " + e);
+			spiegelFehlgeschlagen(ticketId, 1);
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Endgueltig gescheiterte Spiegelungen je Ticket
+	// -----------------------------------------------------------------------
+
+	/**
+	 * Wie viele Spiegelungen je Ticket seit dem letzten
+	 * {@link #sichereVorDemLoeschen} endgueltig gescheitert sind (nach allen
+	 * Wiederholungen). Zu grosse Dateien zaehlen nicht — die sind vermerkt.
+	 */
+	private static final java.util.Map<Long, java.util.concurrent.atomic.AtomicInteger> SPIEGEL_FEHLER =
+			new java.util.concurrent.ConcurrentHashMap<>();
+
+	private static void spiegelFehlgeschlagen(long ticketId, int anzahl) {
+		SPIEGEL_FEHLER.computeIfAbsent(ticketId, k -> new java.util.concurrent.atomic.AtomicInteger())
+				.addAndGet(anzahl);
+	}
+
+	/** Gescheiterte Spiegelungen seit dem letzten Abgleich vor dem Loeschen. */
+	public static int spiegelFehler(long ticketId) {
+		final var zahl = SPIEGEL_FEHLER.get(ticketId);
+		return zahl == null ? 0 : zahl.get();
 	}
 
 	// -----------------------------------------------------------------------

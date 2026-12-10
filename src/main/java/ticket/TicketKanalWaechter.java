@@ -120,11 +120,49 @@ public class TicketKanalWaechter extends ListenerAdapter {
 	 */
 	@Override
 	public void onReady(@Nonnull ReadyEvent event) {
-		ARBEIT.execute(() -> {
-			for (final Guild guild : event.getJDA().getGuilds()) {
+		final net.dv8tion.jda.api.JDA jda = event.getJDA();
+		ARBEIT.execute(() -> abgleichAllerServer(jda));
+		// Und danach regelmaessig (Lauf archiv, 10.12.2026): scheitert das
+		// Retten (Storage-Upload, Ratenlimit, Anhaenge noch in der Spiegelung),
+		// blieb das Ticket bis zum naechsten Neustart liegen — der Verlauf
+		// solange nur in der Datenbank, und Neustarts sind selten.
+		if (WIEDERHOLUNG_GEPLANT.compareAndSet(false, true)) {
+			WIEDERHOLUNG.scheduleWithFixedDelay(() -> ARBEIT.execute(() -> abgleichAllerServer(jda)),
+					WIEDERHOLEN_MIN, WIEDERHOLEN_MIN, java.util.concurrent.TimeUnit.MINUTES);
+		}
+	}
+
+	/** Abstand der Wiederholung; der Abgleich liest nur den Cache, kostet also nichts. */
+	static final long WIEDERHOLEN_MIN = 15;
+
+	private static final java.util.concurrent.atomic.AtomicBoolean WIEDERHOLUNG_GEPLANT =
+			new java.util.concurrent.atomic.AtomicBoolean();
+
+	private static final java.util.concurrent.ScheduledExecutorService WIEDERHOLUNG =
+			Executors.newSingleThreadScheduledExecutor(r -> {
+				final Thread t = new Thread(r, "kanal-geloescht-wiederholung");
+				t.setDaemon(true);
+				return t;
+			});
+
+	private static void abgleichAllerServer(net.dv8tion.jda.api.JDA jda) {
+		// Waehrend eines Neuaufbaus der Sitzung kann der Kanalcache luecken-
+		// haft sein — dann lieber eine Runde auslassen.
+		if (jda.getStatus() != net.dv8tion.jda.api.JDA.Status.CONNECTED) {
+			return;
+		}
+		for (final Guild guild : jda.getGuilds()) {
+			try {
 				nachholen(guild);
+			} catch (final Throwable e) {
+				// Ein Fehler auf einem Server darf weder die anderen noch die
+				// naechste Wiederholung kosten.
+				System.err.println("Kanalabgleich auf " + guild.getName() + " gescheitert: " + e);
+				if (e instanceof VirtualMachineError v) {
+					throw v;
+				}
 			}
-		});
+		}
 	}
 
 	/**
@@ -132,24 +170,46 @@ public class TicketKanalWaechter extends ListenerAdapter {
 	 * Abgleich nicht ueber einen einzelnen Server laufen lassen, ohne dabei die
 	 * Produktivserver mitzunehmen.
 	 */
+	private static final java.util.Map<String, Integer> ZU_VIELE_GEMELDET =
+			new java.util.concurrent.ConcurrentHashMap<>();
+
+	private static final java.util.Set<Long> BEMERKT = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
 	static void nachholen(Guild guild) {
 		final List<Ticket> verwaist = new ArrayList<>();
 		for (final Ticket ticket : TicketDao.nichtGeloescht(guild.getId())) {
-			if (guild.getGuildChannelById(ticket.channelId()) == null) {
+			// Den hat der Bot gerade selbst geloescht; TicketService.delete
+			// stellt gleich den Status um. Sonst kaeme bei der Wiederholung
+			// alle 15 min ein zweiter Log-Eintrag "von Hand gelöscht".
+			if (guild.getGuildChannelById(ticket.channelId()) == null
+					&& !TicketService.warEigeneLoeschung(ticket.channelId())) {
 				verwaist.add(ticket);
 			}
 		}
 		if (verwaist.isEmpty()) {
+			ZU_VIELE_GEMELDET.remove(guild.getId());
 			return;
 		}
 		if (verwaist.size() > HOECHSTENS_BEIM_START) {
+			// Seit der Abgleich alle 15 Minuten laeuft: nur melden, wenn sich
+			// die Zahl aendert — stdout/stderr gehen auch in den Discord-Log.
+			final Integer vorher = ZU_VIELE_GEMELDET.put(guild.getId(), verwaist.size());
+			if (vorher != null && vorher == verwaist.size()) {
+				return;
+			}
 			System.err.println("Auf " + guild.getName() + " fehlen " + verwaist.size()
 					+ " Ticketkanäle. Das sind zu viele für einen Zufall — der Bot fasst sie"
 					+ " nicht an. Bitte mit ./check.sh nachsehen.");
 			return;
 		}
+		ZU_VIELE_GEMELDET.remove(guild.getId());
 		for (final Ticket ticket : verwaist) {
-			System.out.println("Beim Start bemerkt: Kanal zu Ticket " + ticket.channelName()
+			if (!BEMERKT.add(ticket.id())) {
+				// Schon einmal gemeldet und noch nicht gerettet: still erneut versuchen.
+				rette(guild, ticket, werHatGeloescht(guild, ticket.channelId(), 1));
+				continue;
+			}
+			System.out.println("Abgleich: Kanal zu Ticket " + ticket.channelName()
 					+ " (id " + ticket.id() + ") gibt es nicht mehr.");
 			rette(guild, ticket, werHatGeloescht(guild, ticket.channelId(), 1));
 		}

@@ -38,7 +38,8 @@ public final class TranscriptArchiver {
 
 	/** Eine Zeile des Verlaufs, so wie sie in der Datenbank steht. */
 	private record Row(String messageId, String authorId, String authorName, boolean bot,
-			String content, String embedsJson, String sentAt, String editedAt, String deletedAt) {
+			String content, String embedsJson, String sentAt, String editedAt, String deletedAt,
+			String threadId, String threadName) {
 	}
 
 	/** Warum archiviert wird — das aendert den Log-Eintrag und die DM. */
@@ -78,11 +79,27 @@ public final class TranscriptArchiver {
 	 * gehoert die ins Archiv.
 	 */
 	static boolean archivIstAktuell(long ticketId) {
+		// Seit 10.12.2026 zaehlt auch, was NACH dem Archiv in die Datenbank kam,
+		// egal wann es geschrieben wurde: nachgetragene Nachrichten (alter
+		// Zeitstempel), nachgespiegelte Anhaenge, vermerkte zu grosse Dateien.
+		// Sonst schrieb das Loeschen nach dem Abgleich nicht neu, und genau das
+		// Nachgeholte fehlte im Archiv.
 		return Database.count(
 				"SELECT COUNT(*) FROM transcript_archives a "
-						+ "WHERE a.ticket_id = ? AND NOT EXISTS ("
+						+ "WHERE a.ticket_id = ? "
+						+ "AND NOT EXISTS (SELECT 1 FROM ticket_attachments t "
+						+ "  WHERE t.ticket_id = a.ticket_id AND t.stored_at > a.archived_at) "
+						+ "AND NOT EXISTS (SELECT 1 FROM ticket_anhang_luecken l "
+						+ "  WHERE l.ticket_id = a.ticket_id AND l.erfasst_at > a.archived_at) "
+						+ "AND NOT EXISTS ("
 						+ "  SELECT 1 FROM ticket_messages m "
-						+ "  WHERE m.ticket_id = a.ticket_id AND m.sent_at > a.archived_at "
+						+ "  WHERE m.ticket_id = a.ticket_id "
+						+ "  AND (m.sent_at > a.archived_at OR m.erfasst_at > a.archived_at "
+						// Bearbeitet oder geloescht nach dem Archiv — nur bei Menschen:
+						// der Bot nimmt nach dem Schliessen die Knoepfe aus seinen
+						// Nachrichten, das zaehlt Discord auch als Bearbeitung (94 von
+						// 103 Faellen im Bestand) und darf kein Doppel-Archiv ausloesen.
+						+ "       OR (NOT m.author_bot AND (m.edited_at > a.archived_at OR m.deleted_at > a.archived_at))) "
 						+ "  AND NOT (m.author_bot AND COALESCE(m.content, '') = '' "
 						+ "    AND (m.embeds_json IS NULL OR m.embeds_json->0->>'title' = ?) "
 						+ "    AND NOT EXISTS (SELECT 1 FROM ticket_attachments t "
@@ -127,6 +144,9 @@ public final class TranscriptArchiver {
 	 */
 	public static final long SPIEGEL_WARTEN_MS = 90_000L;
 
+	/** Wie {@link #SPIEGEL_WARTEN_MS}; Tests verkuerzen es. */
+	static volatile long spiegelWartenMs = SPIEGEL_WARTEN_MS;
+
 	/**
 	 * @return {@code true}, wenn der Verlauf danach im Storage-Kanal liegt
 	 *         (neu geschrieben, schon aktuell vorhanden, oder es war nichts
@@ -137,13 +157,28 @@ public final class TranscriptArchiver {
 		// Erst die Anhaenge fertig spiegeln lassen, sonst fehlen sie im
 		// Archiv-Post — und beim Loeschen verschwindet mit dem Kanal auch die
 		// Quelle, aus der sie noch zu holen waeren (Review 09.12.2026).
-		final boolean spiegelFertig = TranscriptRecorder.warteAufSpiegel(ticket.id(), SPIEGEL_WARTEN_MS);
-		if (!spiegelFertig && anlass == Anlass.GELOESCHT) {
+		final boolean spiegelFertig = TranscriptRecorder.warteAufSpiegel(ticket.id(), spiegelWartenMs);
+		// Auch wenn der Kanal schon weg ist (KANAL_ENTFERNT): eine Spiegelung,
+		// die erst nach dem Archiv fertig wird, stuende in keinem Archiv-Post.
+		// Das Ticket bleibt dann stehen, und der Waechter versucht es beim
+		// naechsten Durchgang (Lauf archiv, 10.12.2026).
+		if (!spiegelFertig && anlass != Anlass.GESCHLOSSEN) {
 			System.err.println("Ticket " + ticket.channelName() + ": Anhänge werden noch gespiegelt — "
-					+ "der Kanal bleibt vorerst stehen.");
+					+ (anlass == Anlass.GELOESCHT ? "der Kanal bleibt vorerst stehen."
+							: "das Archiv wird später geschrieben."));
+			return false;
+		}
+		if (anlass == Anlass.GELOESCHT && TranscriptRecorder.spiegelFehler(ticket.id()) > 0) {
+			System.err.println("Ticket " + ticket.channelName() + ": eine Anhang-Spiegelung ist gescheitert — "
+					+ "der Kanal bleibt stehen.");
 			return false;
 		}
 
+		// E: Stand VOR dem Lesen festhalten. Was waehrend des Uploads
+		// ankommt, steht nicht im Archiv und muss deshalb als juenger gelten
+		// (Zweitpruefung 10.12.2026: bisher galt der Zeitpunkt nach dem Upload).
+		final java.sql.Timestamp stand = Database.queryOne("SELECT LOCALTIMESTAMP",
+				rs -> rs.getTimestamp(1)).orElse(null);
 		final List<Row> rows = loadRows(ticket.id());
 		final Map<String, Integer> perAuthor = countPerAuthor(rows);
 
@@ -163,9 +198,9 @@ public final class TranscriptArchiver {
 
 		String archiveMessageId = null;
 		boolean gesichert = !neuSchreiben;
-		final TextChannel storage = storageChannel();
+		final TextChannel storage = storageKanal();
 		if (storage != null && neuSchreiben) {
-			archiveMessageId = writeArchive(storage, ticket, panel, closedBy, rows);
+			archiveMessageId = writeArchive(storage, ticket, panel, closedBy, rows, stand);
 			gesichert = archiveMessageId != null;
 		} else if (storage == null && neuSchreiben) {
 			System.err.println("Kein Storage-Kanal — Ticket " + ticket.channelName()
@@ -231,7 +266,8 @@ public final class TranscriptArchiver {
 		storageFuerTests = kanal;
 	}
 
-	private static TextChannel storageChannel() {
+	/** Der Storage-Kanal fuer Archive und gespiegelte Anhaenge (in Tests der Wegwerf-Kanal). */
+	public static TextChannel storageKanal() {
 		final TextChannel test = storageFuerTests;
 		if (test != null) {
 			return test;
@@ -245,7 +281,8 @@ public final class TranscriptArchiver {
 
 	private static List<Row> loadRows(long ticketId) {
 		return Database.query(
-				"SELECT message_id, author_id, author_name, author_bot, content, embeds_json, sent_at, edited_at, deleted_at "
+				"SELECT message_id, author_id, author_name, author_bot, content, embeds_json, sent_at, edited_at, deleted_at, "
+						+ "thread_id, thread_name "
 						+ "FROM ticket_messages WHERE ticket_id = ? ORDER BY sent_at, id",
 				rs -> new Row(
 						rs.getString("message_id"),
@@ -256,7 +293,9 @@ public final class TranscriptArchiver {
 						rs.getString("embeds_json"),
 						String.valueOf(rs.getTimestamp("sent_at")),
 						rs.getTimestamp("edited_at") == null ? null : String.valueOf(rs.getTimestamp("edited_at")),
-						rs.getTimestamp("deleted_at") == null ? null : String.valueOf(rs.getTimestamp("deleted_at"))),
+						rs.getTimestamp("deleted_at") == null ? null : String.valueOf(rs.getTimestamp("deleted_at")),
+						rs.getString("thread_id"),
+						rs.getString("thread_name")),
 				ticketId);
 	}
 
@@ -270,7 +309,7 @@ public final class TranscriptArchiver {
 	}
 
 	private static String writeArchive(TextChannel storage, Ticket ticket, Panel panel,
-			String closedBy, List<Row> rows) {
+			String closedBy, List<Row> rows, java.sql.Timestamp stand) {
 		try {
 			final ObjectNode root = JSON.createObjectNode();
 			root.put("ticket_id", ticket.id());
@@ -302,6 +341,10 @@ public final class TranscriptArchiver {
 				if (r.deletedAt() != null) {
 					m.put("deleted_at", r.deletedAt());
 				}
+				if (r.threadId() != null) {
+					m.put("thread_id", r.threadId());
+					m.put("thread_name", r.threadName());
+				}
 			}
 
 			// Anhaenge sind schon beim Mitschreiben gespiegelt worden; hier
@@ -321,6 +364,25 @@ public final class TranscriptArchiver {
 						return null;
 					}, ticket.id());
 
+			// Was sich nie spiegeln liess (groesser als der Storage annimmt):
+			// das Archiv sagt wenigstens, dass es die Datei gab.
+			final List<String[]> luecken = Database.query(
+					"SELECT l.filename, l.size_bytes, l.grund, m.message_id FROM ticket_anhang_luecken l "
+							+ "LEFT JOIN ticket_messages m ON m.id = l.ticket_message_id "
+							+ "WHERE l.ticket_id = ? ORDER BY l.id",
+					rs -> new String[] { rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4) },
+					ticket.id());
+			if (!luecken.isEmpty()) {
+				final ArrayNode nicht = root.putArray("nicht_gesichert");
+				for (final String[] l : luecken) {
+					final ObjectNode a = nicht.addObject();
+					a.put("filename", l[0]);
+					a.put("size_bytes", l[1] == null ? null : Long.valueOf(l[1]));
+					a.put("grund", l[2]);
+					a.put("message_id", l[3]);
+				}
+			}
+
 			final byte[] payload = JSON.writerWithDefaultPrettyPrinter()
 					.writeValueAsBytes(root);
 
@@ -337,15 +399,15 @@ public final class TranscriptArchiver {
 					.complete();
 
 			Database.update(
-					"INSERT INTO transcript_archives (ticket_id, storage_channel_id, storage_message_id) "
-							+ "VALUES (?, ?, ?) ON CONFLICT (ticket_id) DO UPDATE "
+					"INSERT INTO transcript_archives (ticket_id, storage_channel_id, storage_message_id, archived_at) "
+							+ "VALUES (?, ?, ?, COALESCE(?, LOCALTIMESTAMP)) ON CONFLICT (ticket_id) DO UPDATE "
 							+ "SET storage_channel_id = EXCLUDED.storage_channel_id, "
 							+ "storage_message_id = EXCLUDED.storage_message_id, "
 							// Sonst bliebe der Zeitpunkt des ERSTEN Archivs stehen, und
 							// nach Wiedereroeffnen und erneutem Schliessen galte das
 							// neue Archiv faelschlich als lueckenhaft.
-							+ "archived_at = CURRENT_TIMESTAMP",
-					ticket.id(), storage.getId(), posted.getId());
+							+ "archived_at = EXCLUDED.archived_at",
+					ticket.id(), storage.getId(), posted.getId(), stand);
 
 			return posted.getId();
 		} catch (final Exception e) {

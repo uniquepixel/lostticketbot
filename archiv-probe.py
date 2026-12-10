@@ -11,6 +11,14 @@ die Datenbank:
   3. Jeder gespiegelte Anhang (ticket_attachments) liegt noch im Kanal.
   4. Geschlossene/gelöschte Tickets ohne Archiv, Archiv-Posts ohne Ticket,
      Doppel-Posts (nur gezählt).
+  5. (seit 10.12.2026) Bei gelöschten Tickets: jeder gespiegelte Anhang steht
+     auch im JSON des Archivs.
+  6. (seit 10.12.2026) Discord ist die Wahrheit: jeder noch stehende
+     Ticketkanal samt Threads wird gelesen. Was dort steht und der Datenbank
+     fehlt (Nachricht, gespiegelter Anhang), ginge bei einem Löschen von Hand
+     verloren – denn dann gibt es nur noch die Datenbank. Die Punkte 1–4
+     können das nicht sehen, sie vergleichen nur Datenbank mit Storage.
+     Abschaltbar mit --ohne-kanaele.
 
 Gibt keine Nachrichtentexte und keine Zugangswerte aus, nur Zahlen, Ticket-IDs
 und Kanalnamen. Exit 0 = alles deckt sich, 1 = Abweichungen, 2 = Probe selbst
@@ -18,7 +26,7 @@ gescheitert.
 
 Aufruf (auf dem Homeserver):
     set -a; . ~/.config/lostticketbot/bot.env; set +a
-    python3 archiv-probe.py [--ausfuehrlich] [--max-seiten N]
+    python3 archiv-probe.py [--ausfuehrlich] [--max-seiten N] [--ohne-kanaele]
 """
 import json
 import os
@@ -35,6 +43,8 @@ KOPF = re.compile(r"Ticket-ID (\d+)\s*$")
 # Zwischen INSERT der letzten Nachricht und archived_at liegt der Upload.
 # Nachrichten, die in dieser Spanne eintreffen, dürfen im Archiv fehlen.
 EPOCH_DISCORD = 1420070400000
+# 10.12.2026 00:00 UTC: ab da prüft der Bot vor dem Löschen, ob jeder Anhang im Archiv steht.
+ARCHIV_PRUEFT_ANHAENGE_SEIT_MS = 1796860800000
 
 
 def umgebung(name):
@@ -116,6 +126,111 @@ def kanal_durchgehen(kanal, token, max_seiten):
         vor = seite[-1]["id"]
 
 
+def snowflake_ms(sf):
+    return (int(sf) >> 22) + EPOCH_DISCORD
+
+
+def verlauf(kanal, token):
+    """Alle Nachrichten eines Kanals oder Threads (None, wenn es ihn nicht gibt)."""
+    alle = []
+    vor = None
+    while True:
+        url = f"{API}/channels/{kanal}/messages?limit=100" + (f"&before={vor}" if vor else "")
+        try:
+            seite = json.loads(hole(url, token))
+        except urllib.error.HTTPError as fehler:
+            if fehler.code in (403, 404):
+                return None   # weg oder nicht lesbar: ein Kanal darf die Probe nicht abbrechen
+            raise
+        alle.extend(seite)
+        if len(seite) < 100:
+            return alle
+        vor = seite[-1]["id"]
+
+
+def archivierte_threads(kanal, token, art):
+    """Archivierte Threads eines Kanals (art: public/private), alle Seiten."""
+    threads = []
+    vor = None
+    while True:
+        url = f"{API}/channels/{kanal}/threads/archived/{art}?limit=100" + (f"&before={vor}" if vor else "")
+        try:
+            antwort = json.loads(hole(url, token))
+        except urllib.error.HTTPError as fehler:
+            if fehler.code in (403, 404):
+                return threads
+            raise
+        threads.extend(antwort.get("threads", []))
+        if not antwort.get("has_more") or not antwort.get("threads"):
+            return threads
+        vor = antwort["threads"][-1].get("thread_metadata", {}).get("archive_timestamp")
+
+
+def kanaele_pruefen(token, fehler, hinweise):
+    """Punkt 6: stehende Ticketkanäle (und ihre Threads) gegen die Datenbank."""
+    offen = sql("SELECT id, guild_id, channel_id, channel_name FROM tickets WHERE status <> 'deleted'")
+    hat_luecken = sql("SELECT to_regclass('ticket_anhang_luecken') IS NOT NULL AS da")[0]["da"]
+    bekannt = {}
+    for z in sql("SELECT ticket_id, message_id FROM ticket_messages m "
+                 "WHERE ticket_id IN (SELECT id FROM tickets WHERE status <> 'deleted')"):
+        bekannt.setdefault(z["ticket_id"], set()).add(z["message_id"])
+    gespiegelt = {}
+    for z in sql("SELECT m.ticket_id, m.message_id, a.filename FROM ticket_attachments a "
+                 "JOIN ticket_messages m ON m.id = a.ticket_message_id "
+                 "WHERE m.ticket_id IN (SELECT id FROM tickets WHERE status <> 'deleted')"):
+        gespiegelt.setdefault((z["ticket_id"], z["message_id"]), []).append(z["filename"])
+    zu_gross = set()
+    if hat_luecken:
+        zu_gross = {z["attachment_id"] for z in sql("SELECT attachment_id FROM ticket_anhang_luecken")}
+
+    aktive = {}
+    for gid in sorted({t["guild_id"] for t in offen}):
+        try:
+            for t in json.loads(hole(f"{API}/guilds/{gid}/threads/active", token)).get("threads", []):
+                aktive.setdefault(t.get("parent_id"), []).append(t)
+        except urllib.error.HTTPError as e:
+            hinweise.append(f"Aktive Threads von Server {gid} nicht lesbar (HTTP {e.code})")
+
+    grenze_ms = time.time() * 1000 - 5 * 60 * 1000   # ganz Frisches kann noch unterwegs sein
+    kanaele = threads_gesamt = fehlen = nicht_gespiegelt = 0
+    for t in offen:
+        nachrichten = verlauf(t["channel_id"], token)
+        if nachrichten is None:
+            continue   # Kanal weg: Sache des Kanalwächters (und von Punkt 4)
+        kanaele += 1
+        threads = {x["id"]: x for x in aktive.get(t["channel_id"], [])}
+        for art in ("public", "private"):
+            for x in archivierte_threads(t["channel_id"], token, art):
+                threads.setdefault(x["id"], x)
+        for th in threads:
+            threads_gesamt += 1
+            nachrichten += verlauf(th, token) or []
+        fehlt_hier = anhang_hier = 0
+        for n in nachrichten:
+            if snowflake_ms(n["id"]) > grenze_ms:
+                continue
+            if n["id"] not in bekannt.get(t["id"], set()):
+                fehlt_hier += 1
+                continue
+            vorhanden = list(gespiegelt.get((t["id"], n["id"]), []))
+            for a in n.get("attachments", []):
+                if a["id"] in zu_gross:
+                    continue
+                if a.get("filename") in vorhanden:
+                    vorhanden.remove(a.get("filename"))
+                else:
+                    anhang_hier += 1
+        fehlen += fehlt_hier
+        nicht_gespiegelt += anhang_hier
+        if fehlt_hier or anhang_hier:
+            fehler.append(f"Ticket {t['id']} ({t['channel_name']}): im Kanal stehen {fehlt_hier} Nachrichten, "
+                          f"die der Datenbank fehlen, und {anhang_hier} nicht gespiegelte Anhänge "
+                          f"({len(threads)} Threads) – bei einem Löschen von Hand wären sie verloren")
+    print(f"Stehende Kanäle: {kanaele} gelesen samt {threads_gesamt} Threads, {fehlen} Nachrichten fehlen "
+          f"in der Datenbank, {nicht_gespiegelt} Anhänge nicht gespiegelt"
+          + (f", {len(zu_gross)} als zu groß vermerkt" if zu_gross else ""))
+
+
 def main():
     ausfuehrlich = "--ausfuehrlich" in sys.argv
     max_seiten = 0
@@ -142,11 +257,18 @@ def main():
                  " AND NOT EXISTS (SELECT 1 FROM ticket_attachments a WHERE a.ticket_message_id = m.id)"
                  ") AS schliessnachricht, "
                  "(EXTRACT(EPOCH FROM sent_at) * 1000)::bigint AS gesendet_ms, "
-                 "(EXTRACT(EPOCH FROM edited_at) * 1000)::bigint AS bearbeitet_ms "
+                 "(EXTRACT(EPOCH FROM edited_at) * 1000)::bigint AS bearbeitet_ms, "
+                 # Seit 10.12.2026: nachgetragene Nachrichten haben ein altes sent_at,
+                 # kamen aber nach dem Archiv in die DB – wie archivIstAktuell im Bot.
+                 "(EXTRACT(EPOCH FROM erfasst_at) * 1000)::bigint AS erfasst_ms "
                  "FROM ticket_messages m WHERE ticket_id IN (SELECT ticket_id FROM transcript_archives)"):
         db_nachrichten.setdefault(z["ticket_id"], {})[z["message_id"]] = z
-    anhaenge = sql("SELECT ticket_id, filename, storage_channel_id, storage_message_id, storage_attach_id "
+    anhaenge = sql("SELECT ticket_id, filename, storage_channel_id, storage_message_id, storage_attach_id, "
+                   "(EXTRACT(EPOCH FROM stored_at) * 1000)::bigint AS gespiegelt_ms "
                    "FROM ticket_attachments")
+    anhaenge_je_ticket = {}
+    for a in anhaenge:
+        anhaenge_je_ticket.setdefault(a["ticket_id"], []).append(a)
 
     start = time.time()
     posts, vollstaendig = kanal_durchgehen(kanal, token, max_seiten)
@@ -200,7 +322,8 @@ def main():
         for mid, m in db_nachrichten.get(tid, {}).items():
             if mid not in im_archiv:
                 # Nach dem Archiv geschrieben? Dann fehlt sie zu Recht (bis zum Löschen).
-                if m["gesendet_ms"] > z["archiviert_ms"] - 5000:
+                if m["gesendet_ms"] > z["archiviert_ms"] - 5000 or (
+                        m["erfasst_ms"] and m["erfasst_ms"] > z["archiviert_ms"]):
                     if not m["schliessnachricht"]:
                         spaeter += 1
                 else:
@@ -211,6 +334,20 @@ def main():
                     bearbeitet and bearbeitet > z["archiviert_ms"] - 5000):
                 anders += 1
         nur_archiv = sum(1 for mid in im_archiv if mid not in db_nachrichten.get(tid, {}))
+        # 5: Bei gelöschten Tickets muss jeder gespiegelte Anhang im JSON stehen
+        # – sonst kennt ihn nach dem Verlust der Datenbank niemand mehr.
+        if tickets.get(tid, {}).get("status") == "deleted":
+            im_json = {a.get("storage_attach_id") for a in archiv.get("attachments", [])}
+            ohne = [a for a in anhaenge_je_ticket.get(tid, []) if a["storage_attach_id"] not in im_json]
+            if ohne:
+                text = (f"Ticket {tid} ({name}): gelöscht, aber {len(ohne)} gespiegelte Anhänge "
+                        f"fehlen im Archiv-JSON (die Dateien liegen im Storage, nur der Zeiger fehlt)")
+                # Vor dem 10.12.2026 wartete das Archiv nicht immer auf die Spiegelung;
+                # solche Altfälle sind nicht mehr zu beheben und sollen nicht jede Woche melden.
+                if z["archiviert_ms"] >= ARCHIV_PRUEFT_ANHAENGE_SEIT_MS:
+                    fehler.append(text)
+                else:
+                    hinweise.append(text + " – Altfall")
         fehlende_nachrichten += fehlt
         abweichende_texte += anders
         if fehlt or anders or nur_archiv:
@@ -255,6 +392,9 @@ def main():
     if fremd and ausfuehrlich:
         hinweise.append("Archiv-Posts ohne Ticket in der Datenbank (Testläufe?): "
                         + ", ".join(str(t) for t in fremd[:40]) + (" …" if len(fremd) > 40 else ""))
+
+    if "--ohne-kanaele" not in sys.argv:
+        kanaele_pruefen(token, fehler, hinweise)
 
     for h in hinweise:
         print("  Hinweis: " + h)

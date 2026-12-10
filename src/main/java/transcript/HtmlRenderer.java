@@ -57,7 +57,7 @@ public final class HtmlRenderer {
 
 	private record Zeile(long id, String autorId, String autorName, boolean bot, String inhalt,
 			List<Einbettungen.Einbettung> embeds, LocalDateTime gesendet, boolean bearbeitet,
-			boolean geloescht) {
+			boolean geloescht, String thread) {
 	}
 
 	private record Anhang(String dateiname, String contentType, long groesse,
@@ -132,7 +132,10 @@ public final class HtmlRenderer {
 		}
 		String letzterAutor = null;
 		for (final Zeile z : zeilen) {
-			final boolean fortsetzung = z.autorName().equals(letzterAutor);
+			// Nachrichten aus einem Thread im Ticketkanal (seit 10.12.2026 im
+			// Verlauf) stehen in zeitlicher Reihenfolge dazwischen, markiert.
+			final String autorSchluessel = z.autorName() + "\u0000" + z.thread();
+			final boolean fortsetzung = autorSchluessel.equals(letzterAutor);
 			h.append("<article class=\"msg").append(z.geloescht() ? " geloescht" : "")
 					.append(fortsetzung ? " folge" : "").append("\">\n");
 			if (!fortsetzung) {
@@ -140,7 +143,11 @@ public final class HtmlRenderer {
 				if (z.bot()) {
 					h.append(" <span class=\"bot\">Bot</span>");
 				}
-				h.append("</span><time>").append(zeit(z.gesendet())).append("</time></div>\n");
+				h.append("</span>");
+				if (z.thread() != null) {
+					h.append("<span class=\"marke\">Thread: ").append(esc(z.thread())).append("</span>");
+				}
+				h.append("<time>").append(zeit(z.gesendet())).append("</time></div>\n");
 			}
 			if (z.inhalt() != null && !z.inhalt().isBlank()) {
 				h.append("<div class=\"text\">").append(inhaltFormatieren(z.inhalt())).append("</div>\n");
@@ -170,7 +177,7 @@ public final class HtmlRenderer {
 				}
 			}
 			h.append("</article>\n");
-			letzterAutor = z.autorName();
+			letzterAutor = autorSchluessel;
 		}
 		h.append("</main>\n");
 
@@ -198,7 +205,8 @@ public final class HtmlRenderer {
 						Einbettungen.lesen(rs.getString("embeds_json")),
 						rs.getTimestamp("sent_at").toLocalDateTime(),
 						rs.getTimestamp("edited_at") != null,
-						rs.getTimestamp("deleted_at") != null),
+						rs.getTimestamp("deleted_at") != null,
+						rs.getString("thread_name")),
 				ticketId);
 	}
 
