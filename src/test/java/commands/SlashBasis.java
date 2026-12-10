@@ -83,6 +83,7 @@ abstract class SlashBasis {
 
 	@BeforeEach
 	void neuerServer() {
+		ticket.TicketServiceTestZugang.umbenennungenAlleVergessen();
 		guildId = "test-slash-" + System.nanoTime();
 		panelId = PanelDao.create(guildId, "slashpanel");
 		PanelDao.addRole(panelId, SUPPORT, "support");

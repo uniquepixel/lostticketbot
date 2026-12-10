@@ -108,8 +108,11 @@ WorkingDirectory=%h/lostticketbot
 EnvironmentFile=%h/.config/lostticketbot/bot.env
 # Ohne die Encoding-Schalter zerlegt jede Umgebung ohne UTF-8-Locale die Umlaute
 # in Kanalnamen und Willkommenstexten.
-ExecStart=/usr/bin/java -Xmx512m -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 \
-    -Dstderr.encoding=UTF-8 -jar %h/lostticketbot/ticketbot.jar
+# ExitOnOutOfMemoryError (Lauf tbrobust, 10.12.2026): laeuft der Speicher voll,
+# lieber sauber beenden und von systemd neu starten lassen (der Start holt den
+# Verlauf nach), statt mit halb toten Threads weiterzuhumpeln.
+ExecStart=/usr/bin/java -Xmx512m -XX:+ExitOnOutOfMemoryError -Dfile.encoding=UTF-8 \
+    -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -jar %h/lostticketbot/ticketbot.jar
 Restart=always
 RestartSec=10
 # Die JVM endet auf SIGTERM mit 143 – das ist ein sauberes Stoppen, kein Fehler

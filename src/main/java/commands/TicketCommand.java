@@ -148,18 +148,43 @@ public class TicketCommand extends ListenerAdapter {
 			return;
 		}
 
-		event.deferReply().queue(hook -> event.getChannel().asTextChannel().getManager().setName(name)
-				.reason("Umbenannt von " + event.getUser().getName())
-				.queue(ok -> {
-					TicketDao.setChannelName(ticket.id(), name);
-					hook.editOriginalEmbeds(MessageUtil.embed(null,
-							"Kanal heißt jetzt `" + name + "`."
-									+ (name.equals(wunsch) ? ""
-											: "\n\nDiscord erlaubt keine Großbuchstaben und keine Leerzeichen "
-													+ "in Kanalnamen — daraus wurde `" + name + "`."),
-							0x1ec45c)).queue();
-				}, err -> hook.editOriginalEmbeds(MessageUtil.error(
-						"Umbenennen fehlgeschlagen: " + err.getMessage())).queue()));
+		// Discord erlaubt je Kanal zwei Namensänderungen in zehn Minuten; die
+		// dritte hing bisher zehn Minuten auf "denkt nach …" — und sperrte so
+		// lange auch die Rechte des Kanals (Lauf tbrobust, 10.12.2026).
+		final long warten = TicketService.umbenennenMoeglichIn(event.getChannel().getId());
+		if (warten > 0) {
+			event.replyEmbeds(MessageUtil.error("Discord erlaubt nur zwei Umbenennungen je Kanal in 10 Minuten. "
+					+ "Bitte versuch es in " + ((warten + 59_999) / 60_000) + " min noch einmal."))
+					.setEphemeral(true).queue();
+			return;
+		}
+
+		// Im eigenen Faden mit Frist: hat Discord den Kanal doch gesperrt
+		// (etwa nach einer Umbenennung von Hand), wartete queue() sonst zehn
+		// Minuten auf "denkt nach …".
+		final String wer = event.getUser().getName();
+		event.deferReply().queue(hook -> util.Hintergrund.starte("ticket-umbenennen-" + ticket.id(),
+				text -> hook.editOriginalEmbeds(MessageUtil.error(text)).queue(),
+				() -> {
+			try {
+				if (!TicketService.umbenennenMitFrist(event.getChannel().asTextChannel(), name,
+						"Umbenannt von " + wer)) {
+					hook.editOriginalEmbeds(MessageUtil.error("Discord lässt den Kanal gerade nicht umbenennen "
+							+ "(höchstens zwei Namensänderungen je 10 Minuten). Bitte später noch einmal.")).queue();
+					return;
+				}
+			} catch (final RuntimeException e) {
+				hook.editOriginalEmbeds(MessageUtil.error("Umbenennen fehlgeschlagen: " + e.getMessage())).queue();
+				return;
+			}
+			TicketDao.setChannelName(ticket.id(), name);
+			hook.editOriginalEmbeds(MessageUtil.embed(null,
+					"Kanal heißt jetzt `" + name + "`."
+							+ (name.equals(wunsch) ? ""
+									: "\n\nDiscord erlaubt keine Großbuchstaben und keine Leerzeichen "
+											+ "in Kanalnamen — daraus wurde `" + name + "`."),
+					0x1ec45c)).queue();
+		}));
 	}
 
 	private void reopen(SlashCommandInteractionEvent event, Ticket ticket) {

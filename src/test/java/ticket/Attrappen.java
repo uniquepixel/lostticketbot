@@ -194,6 +194,15 @@ public final class Attrappen {
 				return f.apply(a);
 			}
 			p.add(ziel + "." + name + "(" + formatiere(a) + ")");
+			if (name.equals("submit") && java.util.concurrent.CompletableFuture.class.isAssignableFrom(m.getReturnType())) {
+				// Wie complete(), nur als Zukunft (TicketService.mitFrist).
+				if (p.scheitern.contains(ziel)) {
+					return java.util.concurrent.CompletableFuture.failedFuture(
+							new RuntimeException("Discord gescheitert: " + ziel));
+				}
+				final Object roh = p.ergebnisse.get(ziel);
+				return java.util.concurrent.CompletableFuture.completedFuture(roh == OHNE_WERT ? null : roh);
+			}
 			if (name.equals("queue") || name.equals("complete")) {
 				if (p.scheitern.contains(ziel)) {
 					final RuntimeException fehler = new RuntimeException("Discord gescheitert: " + ziel);
