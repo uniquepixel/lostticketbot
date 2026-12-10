@@ -100,7 +100,7 @@ public class Bot extends ListenerAdapter {
 		// begruenden muss, statt der Nebenwirkung, die man uebersieht.
 		erwaehnungenStandardmaessigStumm();
 
-		jda = JDABuilder.createDefault(token)
+		jda = ereignisseEinrichten(JDABuilder.createDefault(token))
 				// GUILD_MEMBERS: noetig, um mitzubekommen, wenn ein Bewerber den
 				// Server verlaesst (Ticket Tool nennt das "Missing user check").
 				// MESSAGE_CONTENT: ohne diesen Intent bleiben alle Transcripts leer.
@@ -128,6 +128,16 @@ public class Bot extends ListenerAdapter {
 			}
 			Database.shutdown();
 		}, "shutdown"));
+	}
+
+	/**
+	 * Listener nicht im Lesethread des Gateways, und jede Interaktion bekommt
+	 * eine Antwort, auch wenn ein Listener wirft — siehe {@link SichereEreignisse}.
+	 * Eigene Methode, damit die Robustheitstests dieselbe Einrichtung pruefen.
+	 */
+	public static JDABuilder ereignisseEinrichten(JDABuilder builder) {
+		return builder.setEventManager(new SichereEreignisse())
+				.setEventPool(SichereEreignisse.faden(), true);
 	}
 
 	/** Siehe den Kommentar am Aufruf. Eigene Methode, damit ein Test sie festhalten kann. */

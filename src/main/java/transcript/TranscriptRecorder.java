@@ -68,16 +68,120 @@ public class TranscriptRecorder extends ListenerAdapter {
 		return t;
 	});
 
+	/**
+	 * Der Mitschnitt laeuft in einem eigenen Faden, nicht im Event-Thread.
+	 *
+	 * Anlass (Lauf tbrobust, 10.12.2026): jede Nachricht auf beiden Servern
+	 * fragt hier die Datenbank, ob ihr Kanal ein Ticket ist. Mit getrennter
+	 * Datenbank wartete jede davon zehn Sekunden auf eine Verbindung — im
+	 * Lesethread des Gateways. Zwoelf Nachrichten hielten ihn zwei Minuten
+	 * fest, Discord kappte die Sitzung, und jede Interaktion dahinter lief ab.
+	 *
+	 * Ein einziger Faden: Anlegen, Bearbeiten und Loeschen derselben Nachricht
+	 * muessen in dieser Reihenfolge ankommen.
+	 */
+	/** So viele Ereignisse duerfen auf den Mitschnitt warten. */
+	static final int MITSCHNITT_PLAETZE = 5_000;
+
+	private static final ExecutorService MITSCHNITT = new java.util.concurrent.ThreadPoolExecutor(1, 1, 0L,
+			java.util.concurrent.TimeUnit.MILLISECONDS,
+			// Begrenzt (Zweitpruefung tbrobust): haengt die Datenbank, ohne
+			// abzulehnen, wartet jede Nachricht beider Server bis zu zehn
+			// Sekunden — ohne Grenze wuchse die Schlange bis zum Speicherende.
+			// Was nicht mehr hineinpasst, holt der Abgleich nach.
+			new java.util.concurrent.LinkedBlockingQueue<>(MITSCHNITT_PLAETZE), r -> {
+				final Thread t = new Thread(r, "mitschnitt");
+				t.setDaemon(true);
+				return t;
+			}, (aufgabe, pool) -> lueckeVermerken("Warteschlange voll",
+					new IllegalStateException(MITSCHNITT_PLAETZE + " Ereignisse warten schon")));
+
+	/** Die Verbindung, fuer das Nachholen nach einer Datenbank-Stoerung. */
+	private static volatile JDA jdaFuerNachholen;
+
+	/**
+	 * Ist beim Mitschreiben die Datenbank ausgefallen? Dann fehlt etwas, und
+	 * zwar unbekannt wo — schon die Frage "ist das ein Ticketkanal?" ging
+	 * nicht. Sobald die Datenbank wieder antwortet, wird jeder Ticketkanal
+	 * abgeglichen.
+	 */
+	private static final java.util.concurrent.atomic.AtomicBoolean LUECKE =
+			new java.util.concurrent.atomic.AtomicBoolean();
+
+	static {
+		Database.beiWiederkehr(TranscriptRecorder::lueckeSchliessen);
+	}
+
+	/** Fuer Tests: wartet, bis alles bis jetzt Eingegangene mitgeschrieben ist. */
+	public static boolean mitschnittAbwarten(long maxMs) {
+		try {
+			final java.util.concurrent.Future<?> f = MITSCHNITT.submit(() -> {
+			});
+			return f.get(maxMs, java.util.concurrent.TimeUnit.MILLISECONDS) == null;
+		} catch (final Exception e) {
+			return false;
+		}
+	}
+
+	private static void imMitschnitt(JDA jda, String was, Runnable arbeit) {
+		jdaFuerNachholen = jda;
+		MITSCHNITT.execute(() -> {
+			final long fehlerVorher = FEHLSCHLAEGE.get();
+			try {
+				arbeit.run();
+				// Eine Luecke ohne Stoerungsvermerk (eine einzelne abgerissene
+				// Verbindung nach einem schnellen Postgres-Neustart) meldet
+				// keine Wiederkehr — dann hier schliessen, sobald ein Schritt
+				// wieder ohne Fehler durchging.
+				if (LUECKE.get() && FEHLSCHLAEGE.get() == fehlerVorher && !Database.gestoert()) {
+					lueckeSchliessen();
+				}
+			} catch (final Database.DatabaseException e) {
+				lueckeVermerken(was, e);
+			} catch (final RuntimeException e) {
+				System.err.println("Mitschnitt (" + was + ") gescheitert: " + e);
+			}
+		});
+	}
+
+	private static final java.util.concurrent.atomic.AtomicLong FEHLSCHLAEGE =
+			new java.util.concurrent.atomic.AtomicLong();
+
+	private static void lueckeVermerken(String was, RuntimeException e) {
+		FEHLSCHLAEGE.incrementAndGet();
+		if (LUECKE.compareAndSet(false, true)) {
+			System.err.println("Mitschnitt: Datenbank nicht erreichbar (" + was + ": " + e.getMessage()
+					+ "). Was jetzt in Tickets geschrieben wird, holt der Bot nach, sobald sie wieder antwortet.");
+		}
+	}
+
+	/**
+	 * Nach einer Datenbank-Stoerung: alle Ticketkanaele abgleichen. Laeuft im
+	 * Nachhol-Faden; der Aufrufer (oft der, der die Wiederkehr bemerkt hat)
+	 * wartet nicht.
+	 */
+	static void lueckeSchliessen() {
+		final JDA jda = jdaFuerNachholen;
+		if (jda == null || !LUECKE.compareAndSet(true, false)) {
+			return;
+		}
+		System.out.println("Mitschnitt: Datenbank antwortet wieder — Ticketverläufe werden abgeglichen.");
+		nachholenAnstossen(jda);
+	}
+
 	@Override
 	public void onMessageReceived(@Nonnull MessageReceivedEvent event) {
 		if (!event.isFromGuild()) {
 			return;
 		}
-		final Optional<Ticket> ticket = ticketZu(event.getChannel());
-		if (ticket.isEmpty()) {
-			return;
-		}
-		erfasse(ticket.get().id(), event.getMessage());
+		final Message message = event.getMessage();
+		imMitschnitt(event.getJDA(), "neue Nachricht", () -> {
+			final Optional<Ticket> ticket = ticketZu(message.getChannel());
+			if (ticket.isEmpty()) {
+				return;
+			}
+			erfasse(ticket.get().id(), message);
+		});
 	}
 
 	/**
@@ -133,6 +237,9 @@ public class TranscriptRecorder extends ListenerAdapter {
 			if (streng) {
 				throw e;
 			}
+			// Nicht nur loggen: sobald die Datenbank wieder antwortet, holt
+			// der Abgleich die Zeile aus dem Kanal nach (Lauf tbrobust).
+			lueckeVermerken("Nachricht " + message.getId(), e);
 			return false;
 		}
 
@@ -187,6 +294,7 @@ public class TranscriptRecorder extends ListenerAdapter {
 	 */
 	@Override
 	public void onReady(@Nonnull ReadyEvent event) {
+		jdaFuerNachholen = event.getJDA();
 		nachholenAnstossen(event.getJDA());
 	}
 
@@ -199,12 +307,17 @@ public class TranscriptRecorder extends ListenerAdapter {
 		nachholenAnstossen(event.getJDA());
 	}
 
-	private void nachholenAnstossen(JDA jda) {
+	private static void nachholenAnstossen(JDA jda) {
 		NACHHOLEN.execute(() -> {
 			for (final Guild guild : jda.getGuilds()) {
 				try {
-					nachholen(guild);
+					FUER_LOESCHEN.nachholen(guild);
 				} catch (final RuntimeException e) {
+					// Flattert die Datenbank noch, beim naechsten Mal erneut
+					// (Zweitpruefung tbrobust) — sonst galt die Luecke als zu.
+					if (Database.verbindungsfehler(e)) {
+						LUECKE.set(true);
+					}
 					System.err.println("Verlauf nachholen auf " + guild.getName() + " gescheitert: " + e);
 				}
 			}
@@ -234,6 +347,9 @@ public class TranscriptRecorder extends ListenerAdapter {
 			try {
 				gesamt += nachholenTicket(ticket, kanal, false);
 			} catch (final RuntimeException e) {
+				if (Database.verbindungsfehler(e)) {
+					LUECKE.set(true);
+				}
 				System.err.println("Verlauf von Ticket " + ticket.id() + " nicht nachholbar: " + e);
 			}
 		}
@@ -444,10 +560,15 @@ public class TranscriptRecorder extends ListenerAdapter {
 
 	@Override
 	public void onMessageUpdate(@Nonnull MessageUpdateEvent event) {
-		if (!event.isFromGuild() || ticketZu(event.getChannel()).isEmpty()) {
+		if (!event.isFromGuild()) {
 			return;
 		}
-		aktualisiere(event.getMessage());
+		final Message message = event.getMessage();
+		imMitschnitt(event.getJDA(), "Bearbeitung", () -> {
+			if (ticketZu(message.getChannel()).isPresent()) {
+				aktualisiere(message);
+			}
+		});
 	}
 
 	/**
@@ -479,13 +600,20 @@ public class TranscriptRecorder extends ListenerAdapter {
 
 	@Override
 	public void onMessageDelete(@Nonnull MessageDeleteEvent event) {
-		if (!event.isFromGuild() || ticketZu(event.getChannel()).isEmpty()) {
+		if (!event.isFromGuild()) {
 			return;
 		}
-		// Der Inhalt bleibt stehen, nur der Zeitpunkt der Loeschung kommt dazu.
-		Database.update(
-				"UPDATE ticket_messages SET deleted_at = CURRENT_TIMESTAMP WHERE message_id = ?",
-				event.getMessageId());
+		final MessageChannel kanal = event.getChannel();
+		final String messageId = event.getMessageId();
+		imMitschnitt(event.getJDA(), "Löschung", () -> {
+			if (ticketZu(kanal).isEmpty()) {
+				return;
+			}
+			// Der Inhalt bleibt stehen, nur der Zeitpunkt der Loeschung kommt dazu.
+			Database.update(
+					"UPDATE ticket_messages SET deleted_at = CURRENT_TIMESTAMP WHERE message_id = ?",
+					messageId);
+		});
 	}
 
 	/**

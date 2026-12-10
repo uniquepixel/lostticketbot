@@ -7,6 +7,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLTransientConnectionException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -52,6 +53,9 @@ public final class Database {
 		config.addDataSourceProperty("connectTimeout", "10");
 		config.addDataSourceProperty("tcpKeepAlive", "true");
 		dataSource = new HikariDataSource(config);
+		gestoertSeit = 0L;
+		naechsterVersuch = 0L;
+		PROBE.set(false);
 	}
 
 	public static void shutdown() {
@@ -61,10 +65,129 @@ public final class Database {
 	}
 
 	public static Connection getConnection() throws SQLException {
-		if (dataSource == null) {
+		final HikariDataSource ds = dataSource;
+		if (ds == null) {
 			throw new IllegalStateException("Database.init() wurde nicht aufgerufen.");
 		}
-		return dataSource.getConnection();
+		// Störungsschalter (Lauf tbrobust, 10.12.2026): ist die Datenbank
+		// gerade nicht erreichbar, wartet nicht jeder Aufrufer erneut die vollen
+		// zehn Sekunden auf eine Verbindung. Gemessen: zwölf Nachrichten bei
+		// getrennter Datenbank hielten den Gateway-Thread zwei Minuten fest,
+		// Discord kappte die Sitzung ("Missed 2 heartbeats"). Jetzt versucht es
+		// je Pause genau ein Aufrufer; alle anderen scheitern sofort.
+		final boolean probe;
+		if (gestoertSeit != 0L) {
+			if (UHR.getAsLong() < naechsterVersuch || !PROBE.compareAndSet(false, true)) {
+				throw new SQLTransientConnectionException("Datenbank seit "
+						+ ((UHR.getAsLong() - gestoertSeit) / 1000) + " s nicht erreichbar — Abfrage nicht versucht");
+			}
+			probe = true;
+		} else {
+			probe = false;
+		}
+		try {
+			final Connection c = ds.getConnection();
+			wiederErreichbar();
+			return c;
+		} catch (final SQLTransientConnectionException e) {
+			// Ohne Ursache ist es ein voller Pool (alle Verbindungen belegt),
+			// keine Störung der Datenbank.
+			if (e.getCause() != null) {
+				nichtErreichbar(e);
+			}
+			throw e;
+		} finally {
+			if (probe) {
+				PROBE.set(false);
+			}
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Störungsschalter
+	// -----------------------------------------------------------------------
+
+	/** So lange scheitern Abfragen nach einem Fehlversuch sofort. */
+	static final long STOERUNG_PAUSE_MS = 3_000L;
+
+	static java.util.function.LongSupplier UHR = System::currentTimeMillis;
+
+	private static volatile long gestoertSeit;
+	private static volatile long naechsterVersuch;
+	private static final java.util.concurrent.atomic.AtomicBoolean PROBE =
+			new java.util.concurrent.atomic.AtomicBoolean();
+	private static final List<Runnable> BEI_WIEDERKEHR = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+	private static synchronized void nichtErreichbar(SQLException e) {
+		final long jetzt = UHR.getAsLong();
+		if (gestoertSeit == 0L) {
+			gestoertSeit = jetzt;
+			System.err.println("Datenbank nicht erreichbar: " + e.getMessage()
+					+ " — Abfragen scheitern jetzt sofort, je " + (STOERUNG_PAUSE_MS / 1000)
+					+ " s gibt es einen neuen Versuch.");
+		}
+		naechsterVersuch = jetzt + STOERUNG_PAUSE_MS;
+	}
+
+	private static void wiederErreichbar() {
+		if (gestoertSeit == 0L) {
+			return;
+		}
+		final long seit;
+		synchronized (Database.class) {
+			if (gestoertSeit == 0L) {
+				return;
+			}
+			seit = gestoertSeit;
+			gestoertSeit = 0L;
+		}
+		System.out.println("Datenbank wieder erreichbar (nach " + ((UHR.getAsLong() - seit) / 1000) + " s).");
+		for (final Runnable r : BEI_WIEDERKEHR) {
+			try {
+				r.run();
+			} catch (final RuntimeException ex) {
+				System.err.println("Nach der Datenbank-Störung: " + ex);
+			}
+		}
+	}
+
+	/**
+	 * Ein Fehler der Verbindung, nicht der Abfrage: keine Verbindung zu
+	 * bekommen, oder eine bestehende ist abgerissen (SQLSTATE-Klasse 08).
+	 * Solche Schritte darf man wiederholen, wenn sie idempotent sind.
+	 */
+	public static boolean verbindungsfehler(Throwable e) {
+		for (Throwable t = e; t != null; t = t.getCause()) {
+			if (t instanceof SQLTransientConnectionException) {
+				return true;
+			}
+			if (t instanceof SQLException sql && sql.getSQLState() != null && sql.getSQLState().startsWith("08")) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Ist die Datenbank gerade als gestört vermerkt? */
+	public static boolean gestoert() {
+		return gestoertSeit != 0L;
+	}
+
+	/**
+	 * Läuft, sobald die Datenbank nach einer Störung wieder antwortet — im
+	 * Thread des Aufrufers, der es gemerkt hat; also kurz halten (Arbeit
+	 * abgeben).
+	 */
+	public static void beiWiederkehr(Runnable r) {
+		BEI_WIEDERKEHR.add(r);
+	}
+
+	/** Nur für Tests. */
+	static void stoerungZuruecksetzen() {
+		gestoertSeit = 0L;
+		naechsterVersuch = 0L;
+		PROBE.set(false);
+		UHR = System::currentTimeMillis;
 	}
 
 	/**

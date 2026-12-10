@@ -269,6 +269,8 @@ class TicketCommandTest extends SlashBasis {
 		assertEquals("ticket-0001", neu(t.id()).channelName());
 
 		p.freigeben();
+		// Seit tbrobust im eigenen Faden (mit Frist gegen Discords Namens-Ratenlimit).
+		assertTrue(p.warteAuf("Discord erlaubt keine Großbuchstaben"), p.toString());
 		assertTrue(p.enthaelt("ticketkanal.getManager.setName(mein-neuer-name)"), p.toString());
 		assertEquals("mein-neuer-name", neu(t.id()).channelName());
 		assertTrue(p.enthaelt("Discord erlaubt keine Großbuchstaben"), p.toString());
@@ -282,7 +284,7 @@ class TicketCommandTest extends SlashBasis {
 		p.scheitern.add("ticketkanal.getManager");
 		ausfuehren(slash("ticket", "umbenennen", m(TEAMLER),
 				Attrappen.option("name", OptionType.STRING, "neu")));
-		assertTrue(p.enthaelt("Umbenennen fehlgeschlagen"), p.toString());
+		assertTrue(p.warteAuf("Umbenennen fehlgeschlagen"), p.toString());
 		assertEquals("ticket-0001", neu(t.id()).channelName());
 	}
 
@@ -396,15 +398,19 @@ class TicketCommandTest extends SlashBasis {
 		p.freigeben();
 		assertTrue(p.warteAuf("Ticket wieder geöffnet."), p.toString());
 		assertEquals(Ticket.Status.OPEN, neu(t.id()).status());
-		assertTrue(p.enthaelt("ticketkanal.getManager.setName("), p.toString());
-		assertTrue(p.index("ereignis.deferReply.queue") < p.index("ticketkanal.getManager"), p.toString());
+		// Die Attrappe traegt schon den offenen Namen "ticket-0001" — seit
+		// tbrobust wird dann nicht sinnlos umbenannt (Discord erlaubt nur zwei
+		// Namensaenderungen je 10 min); die Rechte des Eroeffners kommen zuerst.
+		assertTrue(p.enthaelt("ticketkanal.upsertPermissionOverride.grant("), p.toString());
+		assertFalse(p.enthaelt("ticketkanal.getManager.setName("), p.toString());
+		assertTrue(p.index("ereignis.deferReply.queue") < p.index("ticketkanal."), p.toString());
 	}
 
 	@Test
 	@DisplayName("wiedereroeffnen: Discord-Fehler — Ticket bleibt geschlossen, Fehlertext statt Hänger")
 	void wiedereroeffnenDiscordFehler() {
 		final Ticket t = ticket(false);
-		p.scheitern.add("ticketkanal.getManager");
+		p.scheitern.add("ticketkanal.upsertPermissionOverride");
 		ausfuehren(slash("ticket", "wiedereroeffnen", m(TEAMLER)));
 		assertTrue(p.warteAuf("Wiedereröffnen fehlgeschlagen"), p.toString());
 		assertEquals(Ticket.Status.CLOSED, neu(t.id()).status(),

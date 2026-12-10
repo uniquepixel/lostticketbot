@@ -84,6 +84,7 @@ class KnopfLogikTest {
 
 	@BeforeEach
 	void neuerServer() {
+		ticket.TicketServiceTestZugang.umbenennungenAlleVergessen();
 		guildId = "test-knoepfe-" + System.nanoTime();
 		ticketZaehler = 0;
 		panelId = PanelDao.create(guildId, "knoepfe");
@@ -602,5 +603,45 @@ class KnopfLogikTest {
 	void oeffnenUnbekanntesPanel() {
 		druecke(panel.MenuRenderer.OPEN_PREFIX + "999999999999", fremder());
 		assertTrue(p.warteAuf("Dieser Ticket-Typ existiert nicht mehr."), p.toString());
+	}
+
+	// -----------------------------------------------------------------------
+	// Lauf tbrobust (10.12.2026): Umbenennen-Grenze, Nachziehen, Doppelklick
+	// -----------------------------------------------------------------------
+
+	@Test
+	@DisplayName("Wieder öffnen eines schon offenen Tickets (Doppelklick): kein Discord-Aufruf, nichts geändert")
+	void wiederOeffnenDoppelt() {
+		final Ticket t = ticket(true);
+		TicketService.reopen(guild, t, PanelDao.byId(panelId).orElseThrow());
+		assertFalse(p.enthaelt("ticketkanal.getManager"), p.toString());
+		assertFalse(p.enthaelt("ticketkanal.upsertPermissionOverride"), p.toString());
+		assertEquals(Ticket.Status.OPEN, status(t.id()));
+	}
+
+	@Test
+	@DisplayName("Schon zwei Namensänderungen in 10 min: Schließen benennt nicht um, Status und Name in der DB stimmen")
+	void schliessenOhneUmbenennenImLimit() {
+		final Ticket t = ticket(true);
+		TicketService.umbenennungVermerken(kanal.getId());
+		TicketService.umbenennungVermerken(kanal.getId());
+		assertTrue(TicketService.umbenennenMoeglichIn(kanal.getId()) > 590_000);
+		assertTrue(TicketService.close(guild, t, PanelDao.byId(panelId).orElseThrow(), TEAMLER, null));
+		assertFalse(p.enthaelt("ticketkanal.getManager.setName"), p.toString());
+		assertEquals(Ticket.Status.CLOSED, status(t.id()));
+		assertEquals("ticket-closed-0001", TicketDao.byId(t.id()).orElseThrow().channelName());
+	}
+
+	@Test
+	@DisplayName("Nachziehen liest den Stand erst jetzt: Name und Kategorie folgen dem aktuellen Status")
+	void nachziehenNachAktuellemStand() {
+		final Ticket t = ticket(false);   // DB: geschlossen, "ticket-closed-0001"; Attrappe heißt noch anders
+		assertTrue(TicketService.nachziehen(guild, t.id(), TicketService.NACHZIEHEN_HOECHSTENS));
+		assertTrue(p.enthaelt("ticketkanal.getManager.setName(ticket-closed-0001)"), p.toString());
+		// Und fuer ein geloeschtes Ticket gar nichts mehr.
+		p.leeren();
+		TicketDao.markDeleted(t.id());
+		assertTrue(TicketService.nachziehen(guild, t.id(), TicketService.NACHZIEHEN_HOECHSTENS));
+		assertFalse(p.enthaelt("ticketkanal."), p.toString());
 	}
 }

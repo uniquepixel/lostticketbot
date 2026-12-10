@@ -157,6 +157,9 @@ public final class TranscriptArchiver {
 		// Erst die Anhaenge fertig spiegeln lassen, sonst fehlen sie im
 		// Archiv-Post — und beim Loeschen verschwindet mit dem Kanal auch die
 		// Quelle, aus der sie noch zu holen waeren (Review 09.12.2026).
+		// Der Mitschnitt laeuft seit dem Lauf tbrobust in einem eigenen Faden:
+		// was kurz vor dem Klick geschrieben wurde, soll noch ins Archiv.
+		TranscriptRecorder.mitschnittAbwarten(5_000);
 		final boolean spiegelFertig = TranscriptRecorder.warteAufSpiegel(ticket.id(), spiegelWartenMs);
 		// Auch wenn der Kanal schon weg ist (KANAL_ENTFERNT): eine Spiegelung,
 		// die erst nach dem Archiv fertig wird, stuende in keinem Archiv-Post.
