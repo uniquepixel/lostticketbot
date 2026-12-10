@@ -249,6 +249,15 @@ class VerwaltungEndToEndTest {
 		ok(post("panel/rolle", ich, Map.of("panel", panelId, "rolle", rolle.getId(), "art", "ping")));
 		assertEquals(List.of(rolle.getId()), PanelDao.supportRoles(panelId));
 		assertEquals(List.of(rolle.getId()), PanelDao.pingRoles(panelId));
+		// Eingefügte Erwähnung: gespeichert wird die ID, und die Antwort ist 200
+		// mit dem Rollennamen — bis 10.12.2026 scheiterte erst die Antwort an
+		// JDAs Snowflake-Parser, nachdem die Rolle schon gespeichert war.
+		final JsonNode erw = ok(post("panel/rolle", ich, Map.of("panel", panelId, "rolle", "<@&" + rolle.getId() + ">",
+				"art", "ping", "entfernen", true)));
+		assertTrue(erw.path("meldung").asText().contains("vt-support"), erw.toString());
+		assertTrue(PanelDao.pingRoles(panelId).isEmpty());
+		ok(post("panel/rolle", ich, Map.of("panel", panelId, "rolle", "<@&" + rolle.getId() + ">", "art", "ping")));
+		assertEquals(List.of(rolle.getId()), PanelDao.pingRoles(panelId));
 		abgelehnt(400, post("panel/rolle", ich, Map.of("panel", panelId, "rolle", guild.getPublicRole().getId())),
 				"@everyone");
 		ok(post("panel/rolle", ich, Map.of("panel", panelId, "rolle", rolle.getId(), "art", "ping", "entfernen", true)));
