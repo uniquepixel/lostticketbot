@@ -225,7 +225,16 @@ public final class Verwaltung {
 		}
 	}
 
-	public static void panelRolle(Guild guild, Panel panel, String roleId, String art, boolean entfernen) {
+	/**
+	 * Fügt eine Support- oder Ping-Rolle hinzu oder nimmt sie heraus.
+	 *
+	 * @return die bereinigte Rollen-ID — wer danach den Namen nachschlägt,
+	 *         muss diese nehmen, nicht die Eingabe: eine eingefügte Erwähnung
+	 *         „&lt;@&amp;…&gt;“ ließ JDA bis 10.12.2026 an der Antwort scheitern, obwohl
+	 *         die Rolle schon gespeichert war (Website meldete einen Fehler,
+	 *         das Protokoll fehlte).
+	 */
+	public static String panelRolle(Guild guild, Panel panel, String roleId, String art, boolean entfernen) {
 		final String kind = art == null || art.isBlank() ? "support" : art.trim().toLowerCase();
 		if (!"support".equals(kind) && !"ping".equals(kind)) {
 			throw new Fehler("Art muss „support“ oder „ping“ sein.");
@@ -235,7 +244,7 @@ public final class Verwaltung {
 			// Entfernen geht auch für Rollen, die es auf Discord nicht mehr gibt —
 			// sonst bliebe eine gelöschte Rolle für immer in der Liste.
 			PanelDao.removeRole(panel.id(), id, kind);
-			return;
+			return id;
 		}
 		final Role rolle = guild.getRoleById(id);
 		if (rolle == null) {
@@ -247,6 +256,7 @@ public final class Verwaltung {
 			throw new Fehler("@everyone geht hier nicht.");
 		}
 		PanelDao.addRole(panel.id(), id, kind);
+		return id;
 	}
 
 	/** Eine Frage, wie sie von außen kommt — vor der Prüfung. */
@@ -408,9 +418,29 @@ public final class Verwaltung {
 		MenuDao.removeEntry(menu.id(), panel.id());
 	}
 
-	/** Setzt die Reihenfolge der Einträge nach der Liste der Panel-IDs. */
+	/**
+	 * Setzt die Reihenfolge der Einträge nach der Liste der Panel-IDs.
+	 *
+	 * Die Liste muss jeden Eintrag genau einmal nennen. Bis 10.12.2026 ging
+	 * auch eine Teilliste oder eine mit Doppelten durch: nicht genannte
+	 * Einträge behielten ihre alte Position, ein doppelt genannter rückte ans
+	 * Ende — danach standen zwei Einträge auf derselben Position, und welcher
+	 * vorn erschien, entschied die Beschriftung. Erst alles prüfen, dann
+	 * schreiben.
+	 */
 	public static void menuReihenfolge(Menu menu, List<Long> panelIds) {
 		final List<MenuEntry> vorhanden = MenuDao.entries(menu.id());
+		if (new java.util.HashSet<>(panelIds).size() != panelIds.size()) {
+			throw new Fehler("Ein Panel steht doppelt in der neuen Reihenfolge.");
+		}
+		for (final Long pid : panelIds) {
+			if (vorhanden.stream().noneMatch(x -> x.panelId() == pid)) {
+				throw new Fehler("Panel " + pid + " steht nicht in Menü " + menu.id() + ".");
+			}
+		}
+		if (panelIds.size() != vorhanden.size()) {
+			throw new Fehler("Die neue Reihenfolge muss alle " + vorhanden.size() + " Einträge des Menüs nennen.");
+		}
 		int pos = 0;
 		for (final Long pid : panelIds) {
 			final Optional<MenuEntry> e = vorhanden.stream().filter(x -> x.panelId() == pid).findFirst();
@@ -519,7 +549,14 @@ public final class Verwaltung {
 	 * zwar nicht, aber lesbar soll es auch ohne Discord-Auflösung sein.
 	 */
 	public static void protokoll(Guild guild, String userId, String quelle, String was) {
-		final Member m = guild == null || userId == null ? null : guild.getMemberById(userId);
+		Member m;
+		try {
+			m = guild == null || userId == null ? null : guild.getMemberById(userId);
+		} catch (final RuntimeException e) {
+			// Keine Snowflake (JDA wirft): das Protokoll darf eine schon
+			// geschriebene Änderung nicht nachträglich zum Fehler machen.
+			m = null;
+		}
 		final String wer = (m != null ? m.getUser().getName() : "?") + " (" + userId + ")";
 		System.out.println("⚙️ Ticket-Verwaltung [" + quelle + "] " + (guild == null ? "?" : guild.getName())
 				+ " · " + wer + ": " + was);

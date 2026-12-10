@@ -288,26 +288,30 @@ public final class VerwaltungEndpoints {
 				final String rolle = text(k, "rolle");
 				final String art = textOder(k, "art", "support");
 				final boolean entfernen = Boolean.TRUE.equals(k.get("entfernen"));
-				Verwaltung.panelRolle(guild, p, rolle, art, entfernen);
-				final Role r = guild.getRoleById(rolle);
-				return "Panel „" + p.name() + "“: Rolle " + (r == null ? rolle : r.getName()) + " (" + art + ") "
+				final String id = Verwaltung.panelRolle(guild, p, rolle, art, entfernen);
+				final Role r = guild.getRoleById(id);
+				return "Panel „" + p.name() + "“: Rolle " + (r == null ? id : r.getName()) + " (" + art + ") "
 						+ (entfernen ? "entfernt" : "hinzugefügt");
 			}
 			case "panel/fragen" -> {
 				final Panel p = Verwaltung.panel(gid, zahl(k, "panel"));
 				final List<Verwaltung.FrageEingabe> eingaben = new ArrayList<>();
-				if (k.get("fragen") instanceof List<?> liste) {
-					for (final Object o : liste) {
-						if (!(o instanceof Map<?, ?> f)) {
-							throw new Fehler("Fragen müssen Objekte sein.");
-						}
-						@SuppressWarnings("unchecked")
-						final Map<String, Object> fm = (Map<String, Object>) f;
-						eingaben.add(new Verwaltung.FrageEingabe(
-								textOder(fm, "label", ""), textOder(fm, "placeholder", null),
-								Boolean.TRUE.equals(fm.get("lang")), !Boolean.FALSE.equals(fm.get("pflicht")),
-								fm.get("max") == null || "".equals(fm.get("max")) ? null : zahlInt(fm, "max")));
+				// Die Liste muss da sein: ohne sie (Tippfehler im Schlüssel, null)
+				// wurde bis 10.12.2026 still das ganze Formular entfernt. Leer
+				// entfernen geht weiter — mit einer ausdrücklich leeren Liste.
+				if (!(k.get("fragen") instanceof List<?> liste)) {
+					throw new Fehler("Feld 'fragen' fehlt oder ist keine Liste (leere Liste entfernt das Formular).");
+				}
+				for (final Object o : liste) {
+					if (!(o instanceof Map<?, ?> f)) {
+						throw new Fehler("Fragen müssen Objekte sein.");
 					}
+					@SuppressWarnings("unchecked")
+					final Map<String, Object> fm = (Map<String, Object>) f;
+					eingaben.add(new Verwaltung.FrageEingabe(
+							textOder(fm, "label", ""), textOder(fm, "placeholder", null),
+							Boolean.TRUE.equals(fm.get("lang")), !Boolean.FALSE.equals(fm.get("pflicht")),
+							fm.get("max") == null || "".equals(fm.get("max")) ? null : zahlInt(fm, "max")));
 				}
 				final List<Frage> neu = Verwaltung.fragenSetzen(p, eingaben);
 				return "Panel „" + p.name() + "“: " + (neu.isEmpty() ? "Formular entfernt"
@@ -354,9 +358,14 @@ public final class VerwaltungEndpoints {
 			case "menu/reihenfolge" -> {
 				final Menu m = Verwaltung.menu(gid, zahl(k, "menu"));
 				final List<Long> ids = new ArrayList<>();
-				if (k.get("panels") instanceof List<?> liste) {
-					for (final Object o : liste) {
+				if (!(k.get("panels") instanceof List<?> liste)) {
+					throw new Fehler("Feld 'panels' fehlt oder ist keine Liste.");
+				}
+				for (final Object o : liste) {
+					try {
 						ids.add(Long.parseLong(String.valueOf(o)));
+					} catch (final NumberFormatException e) {
+						throw new Fehler("„" + o + "“ ist keine Panel-ID.");
 					}
 				}
 				Verwaltung.menuReihenfolge(m, ids);
@@ -448,7 +457,13 @@ public final class VerwaltungEndpoints {
 	/** Farbe als Zahl oder als „#1ec45c“/„1ec45c“. */
 	static Integer farbe(Object o) {
 		if (o instanceof Number n) {
-			return n.intValue();
+			// Nicht intValue(): 2^32 + 0x1ec45c wäre sonst still wieder eine
+			// gültige Farbe und 1.5 eine 1. Ganze Zahl im Farbraum oder Fehler.
+			final double d = n.doubleValue();
+			if (d != Math.rint(d) || d < 0 || d > 0xFFFFFF) {
+				throw new Fehler("„" + o + "“ ist keine Farbe (erwartet z. B. #1ec45c).");
+			}
+			return (int) d;
 		}
 		final String s = String.valueOf(o).trim().replace("#", "");
 		try {
