@@ -351,6 +351,25 @@ class DiscordEndToEndTest {
 		return null;
 	}
 
+	/** Wartet bis zu 5 s, bis der Cache den erwarteten Kanalnamen zeigt; gibt den letzten gelesenen zurueck. */
+	private String kanalNameNachCache(String id, String erwartet) {
+		String name = null;
+		for (int versuch = 0; versuch < 20; versuch++) {
+			final TextChannel k = guild.getTextChannelById(id);
+			name = k == null ? null : k.getName();
+			if (erwartet.equals(name)) {
+				return name;
+			}
+			try {
+				Thread.sleep(250);
+			} catch (final InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return name;
+			}
+		}
+		return name;
+	}
+
 	/** Discord bestaetigt das Loeschen, der Cache zieht ueber das Gateway nach. */
 	private boolean kanalIstWeg(String id) {
 		for (int versuch = 0; versuch < 20; versuch++) {
@@ -390,7 +409,9 @@ class DiscordEndToEndTest {
 			final Ticket zu = TicketDao.byId(id).orElseThrow();
 			assertFalse(zu.isOpen(), "Das Ticket muss trotzdem geschlossen sein");
 			assertEquals("e2e-closed-0999", zu.channelName());
-			assertEquals("e2e-closed-0999", guild.getTextChannelById(kanal.getId()).getName(),
+			// Discord bestaetigt die Umbenennung, der Cache zieht ueber das
+			// Gateway nach (Ausliefern 11.12.2026: einmal noch "e2e-weg" gelesen).
+			assertEquals("e2e-closed-0999", kanalNameNachCache(kanal.getId(), "e2e-closed-0999"),
 					"Auch der Kanal muss umbenannt worden sein");
 		} finally {
 			Database.update("DELETE FROM tickets WHERE id = ?", id);
