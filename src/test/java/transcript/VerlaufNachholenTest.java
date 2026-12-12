@@ -191,6 +191,85 @@ class VerlaufNachholenTest {
 		}
 	}
 
+	@Test
+	@DisplayName("Eine weitergeleitete Nachricht steht mit Text und Anhang im Verlauf — neu erfasst und im Altbestand nachgetragen")
+	void weitergeleiteteNachrichtWirdErfasst() {
+		final TextChannel quelle = guild.createTextChannel("nachhol-quelle").setParent(kategorie).complete();
+		final TextChannel lager = guild.createTextChannel("nachhol-lager").setParent(kategorie).complete();
+		final TextChannel eigener = guild.createTextChannel("nachhol-0003").setParent(kategorie).complete();
+		try {
+			final long ticketId = TicketDao.create(guild.getId(), panelId, 3, eigener.getId(),
+					eigener.getName(), guild.getSelfMember().getId());
+			final TranscriptRecorder recorder = new TranscriptRecorder();
+
+			final Message original = quelle.sendMessage("Beweis aus dem Clanchat")
+					.addFiles(net.dv8tion.jda.api.utils.FileUpload.fromData("bildinhalt".getBytes(), "beweis.txt"))
+					.complete();
+			final String weiterId = original.forwardTo(eigener).complete().getId();
+			final Message weiter = eigener.retrieveMessageById(weiterId).complete();
+			assertEquals("", weiter.getContentRaw(), "Discord liefert bei einer Weiterleitung keinen eigenen Text");
+			assertEquals(1, weiter.getMessageSnapshots().size(), "Die Weiterleitung trägt keinen Schnappschuss");
+
+			// Der laufende Bot schreibt mit (und spiegelt, sobald er diese
+			// Fassung faehrt): abwarten, dann den Stand selbst herstellen.
+			schlafe(2500);
+			for (int i = 0; i < 12 && Database.count(
+					"SELECT COUNT(*) FROM ticket_messages WHERE ticket_id = ?", ticketId) > 0
+					&& Database.count("SELECT COUNT(*) FROM ticket_attachments WHERE ticket_id = ?", ticketId) == 0; i++) {
+				schlafe(500);
+			}
+			Database.update("DELETE FROM ticket_messages WHERE ticket_id = ?", ticketId);
+
+			TranscriptArchiver.setzeStorageFuerTests(lager);
+			recorder.erfasse(ticketId, weiter);
+			org.junit.jupiter.api.Assertions.assertTrue(TranscriptRecorder.warteAufSpiegel(ticketId, 60_000));
+			assertEquals(TranscriptRecorder.WEITERGELEITET + ":\nBeweis aus dem Clanchat", inhalt(ticketId, weiterId));
+			assertEquals(List.of("beweis.txt"), Database.query(
+					"SELECT filename FROM ticket_attachments WHERE ticket_id = ?", rs -> rs.getString(1), ticketId),
+					"Der weitergeleitete Anhang wurde nicht gespiegelt");
+
+			// Der Altbestand: Zeile leer, Anhang nie gespiegelt — und ein
+			// Archiv, das davon nichts weiss.
+			Database.update("DELETE FROM ticket_attachments WHERE ticket_id = ?", ticketId);
+			Database.update("UPDATE ticket_messages SET content = '', erfasst_at = NULL WHERE ticket_id = ?", ticketId);
+			Database.update("INSERT INTO transcript_archives (ticket_id, storage_channel_id, storage_message_id, archived_at) "
+					+ "VALUES (?, ?, ?, LOCALTIMESTAMP)", ticketId, lager.getId(), "1");
+			assertEquals(true, TranscriptArchiver.archivIstAktuell(ticketId));
+			schlafe(50);
+			recorder.nachholen(guild);
+			org.junit.jupiter.api.Assertions.assertTrue(TranscriptRecorder.warteAufSpiegel(ticketId, 60_000));
+			assertEquals(TranscriptRecorder.WEITERGELEITET + ":\nBeweis aus dem Clanchat", inhalt(ticketId, weiterId),
+					"Der Abgleich hat den weitergeleiteten Text nicht nachgetragen");
+			assertEquals(1, Database.count("SELECT COUNT(*) FROM ticket_attachments WHERE ticket_id = ?", ticketId),
+					"Der Abgleich hat den weitergeleiteten Anhang nicht nachgespiegelt");
+			Database.update("DELETE FROM ticket_attachments WHERE ticket_id = ?", ticketId);
+			assertEquals(false, TranscriptArchiver.archivIstAktuell(ticketId),
+					"Das Archiv ohne den nachgetragenen Text gilt noch als aktuell — beim Löschen fehlte er");
+
+			// Ein zweiter Abgleich aendert nichts mehr am Text.
+			recorder.nachholen(guild);
+			TranscriptRecorder.warteAufSpiegel(ticketId, 60_000);
+			assertEquals(1, verlauf(ticketId).size());
+			assertEquals(TranscriptRecorder.WEITERGELEITET + ":\nBeweis aus dem Clanchat", inhalt(ticketId, weiterId));
+
+			// Eine Bearbeitung (auch die blosse Linkvorschau) darf den Text
+			// nicht wieder leeren.
+			recorder.aktualisiere(weiter);
+			assertEquals(TranscriptRecorder.WEITERGELEITET + ":\nBeweis aus dem Clanchat", inhalt(ticketId, weiterId));
+		} finally {
+			TranscriptArchiver.setzeStorageFuerTests(null);
+			ticket.TestAufraeumen.ticketKanal(eigener);
+			quelle.delete().complete();
+			lager.delete().complete();
+		}
+	}
+
+	private static String inhalt(long ticketId, String messageId) {
+		return Database.query(
+				"SELECT content FROM ticket_messages WHERE ticket_id = ? AND message_id = ?",
+				rs -> rs.getString(1), ticketId, messageId).get(0);
+	}
+
 	private static String embedsJson(long ticketId, String messageId) {
 		return Database.query(
 				"SELECT embeds_json FROM ticket_messages WHERE ticket_id = ? AND message_id = ?",

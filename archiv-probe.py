@@ -171,9 +171,12 @@ def kanaele_pruefen(token, fehler, hinweise):
     offen = sql("SELECT id, guild_id, channel_id, channel_name FROM tickets WHERE status <> 'deleted'")
     hat_luecken = sql("SELECT to_regclass('ticket_anhang_luecken') IS NOT NULL AS da")[0]["da"]
     bekannt = {}
-    for z in sql("SELECT ticket_id, message_id FROM ticket_messages m "
+    ohne_text = set()
+    for z in sql("SELECT ticket_id, message_id, COALESCE(content, '') = '' AS leer FROM ticket_messages m "
                  "WHERE ticket_id IN (SELECT id FROM tickets WHERE status <> 'deleted')"):
         bekannt.setdefault(z["ticket_id"], set()).add(z["message_id"])
+        if z["leer"]:
+            ohne_text.add((z["ticket_id"], z["message_id"]))
     gespiegelt = {}
     for z in sql("SELECT m.ticket_id, m.message_id, a.filename FROM ticket_attachments a "
                  "JOIN ticket_messages m ON m.id = a.ticket_message_id "
@@ -192,7 +195,7 @@ def kanaele_pruefen(token, fehler, hinweise):
             hinweise.append(f"Aktive Threads von Server {gid} nicht lesbar (HTTP {e.code})")
 
     grenze_ms = time.time() * 1000 - 5 * 60 * 1000   # ganz Frisches kann noch unterwegs sein
-    kanaele = threads_gesamt = fehlen = nicht_gespiegelt = 0
+    kanaele = threads_gesamt = fehlen = nicht_gespiegelt = leer_gesamt = 0
     for t in offen:
         nachrichten = verlauf(t["channel_id"], token)
         if nachrichten is None:
@@ -205,15 +208,24 @@ def kanaele_pruefen(token, fehler, hinweise):
         for th in threads:
             threads_gesamt += 1
             nachrichten += verlauf(th, token) or []
-        fehlt_hier = anhang_hier = 0
+        fehlt_hier = anhang_hier = leer_hier = 0
         for n in nachrichten:
             if snowflake_ms(n["id"]) > grenze_ms:
                 continue
             if n["id"] not in bekannt.get(t["id"], set()):
                 fehlt_hier += 1
                 continue
+            # Seit 12.12.2026: weitergeleitete Nachrichten tragen Text, Anhänge
+            # und Embeds im Schnappschuss, die Nachricht selbst ist leer – ebenso
+            # bei Sticker und Umfrage. Steht dazu nichts in der Datenbank, wäre
+            # die Zeile im Archiv leer.
+            weiter = [(x.get("message") or {}) for x in (n.get("message_snapshots") or [])]
+            if (t["id"], n["id"]) in ohne_text and (
+                    any(w.get("content") or w.get("sticker_items") for w in weiter) or weiter
+                    or n.get("sticker_items") or n.get("poll")):
+                leer_hier += 1
             vorhanden = list(gespiegelt.get((t["id"], n["id"]), []))
-            for a in n.get("attachments", []):
+            for a in list(n.get("attachments", [])) + [a for w in weiter for a in (w.get("attachments") or [])]:
                 if a["id"] in zu_gross:
                     continue
                 if a.get("filename") in vorhanden:
@@ -222,12 +234,16 @@ def kanaele_pruefen(token, fehler, hinweise):
                     anhang_hier += 1
         fehlen += fehlt_hier
         nicht_gespiegelt += anhang_hier
+        leer_gesamt += leer_hier
+        if leer_hier:
+            fehler.append(f"Ticket {t['id']} ({t['channel_name']}): {leer_hier} Nachrichten stehen leer in der "
+                          f"Datenbank, obwohl Discord dazu Weitergeleitetes, einen Sticker oder eine Umfrage hat")
         if fehlt_hier or anhang_hier:
             fehler.append(f"Ticket {t['id']} ({t['channel_name']}): im Kanal stehen {fehlt_hier} Nachrichten, "
                           f"die der Datenbank fehlen, und {anhang_hier} nicht gespiegelte Anhänge "
                           f"({len(threads)} Threads) – bei einem Löschen von Hand wären sie verloren")
     print(f"Stehende Kanäle: {kanaele} gelesen samt {threads_gesamt} Threads, {fehlen} Nachrichten fehlen "
-          f"in der Datenbank, {nicht_gespiegelt} Anhänge nicht gespiegelt"
+          f"in der Datenbank, {nicht_gespiegelt} Anhänge nicht gespiegelt, {leer_gesamt} leer trotz Weiterleitung/Sticker/Umfrage"
           + (f", {len(zu_gross)} als zu groß vermerkt" if zu_gross else ""))
 
 
@@ -330,8 +346,12 @@ def main():
                     fehlt += 1
                 continue
             bearbeitet = m["bearbeitet_ms"]
+            # Seit 12.12.2026 trägt der Abgleich fehlenden Text nach (Weiterleitung,
+            # Sticker, Umfrage) und setzt dabei erfasst_at neu: dann ist das Archiv
+            # zu Recht älter, und das Löschen schreibt es neu.
             if (im_archiv[mid].get("content") or "") != m["content"] and not (
-                    bearbeitet and bearbeitet > z["archiviert_ms"] - 5000):
+                    bearbeitet and bearbeitet > z["archiviert_ms"] - 5000) and not (
+                    m["erfasst_ms"] and m["erfasst_ms"] > z["archiviert_ms"]):
                 anders += 1
         nur_archiv = sum(1 for mid in im_archiv if mid not in db_nachrichten.get(tid, {}))
         # 5: Bei gelöschten Tickets muss jeder gespiegelte Anhang im JSON stehen

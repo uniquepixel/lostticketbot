@@ -227,7 +227,7 @@ public class TranscriptRecorder extends ListenerAdapter {
 					message.getAuthor().getId(),
 					message.getAuthor().getName(),
 					message.getAuthor().isBot(),
-					message.getContentRaw(),
+					textVon(message),
 					embedsVon(message),
 					java.sql.Timestamp.from(message.getTimeCreated().toInstant()),
 					message.getChannel() instanceof ThreadChannel t ? t.getId() : null,
@@ -251,7 +251,7 @@ public class TranscriptRecorder extends ListenerAdapter {
 			return false;
 		}
 
-		spiegelnAnstossen(ticketId, rowId, message.getAttachments());
+		spiegelnAnstossen(ticketId, rowId, anhaengeVon(message));
 		return true;
 	}
 
@@ -381,6 +381,11 @@ public class TranscriptRecorder extends ListenerAdapter {
 		final Set<String> ohneEmbeds = new HashSet<>(Database.query(
 				"SELECT message_id FROM ticket_messages WHERE ticket_id = ? AND embeds_json IS NULL",
 				rs -> rs.getString(1), ticket.id()));
+		// Und Zeilen ohne Text: bis 12.12.2026 stand eine weitergeleitete
+		// Nachricht, ein Sticker oder eine Umfrage leer im Verlauf.
+		final Set<String> ohneText = new HashSet<>(Database.query(
+				"SELECT message_id FROM ticket_messages WHERE ticket_id = ? AND COALESCE(content, '') = ''",
+				rs -> rs.getString(1), ticket.id()));
 		final Set<String> alsBearbeitet = new HashSet<>(Database.query(
 				"SELECT message_id FROM ticket_messages WHERE ticket_id = ? AND edited_at IS NOT NULL",
 				rs -> rs.getString(1), ticket.id()));
@@ -392,6 +397,7 @@ public class TranscriptRecorder extends ListenerAdapter {
 		final List<Message> fehlend = new ArrayList<>();
 		final List<Message> mitAnhang = new ArrayList<>();
 		int ergaenzt = 0;
+		int textErgaenzt = 0;
 		for (final MessageChannel quelle : quellen) {
 			final List<Message> fehlendHier = new ArrayList<>();
 			// forEachRemaining statt for-each: liest seitenweise synchron und
@@ -407,8 +413,19 @@ public class TranscriptRecorder extends ListenerAdapter {
 					fehlendHier.add(message);
 					continue;
 				}
-				if (!message.getAttachments().isEmpty()) {
+				if (!anhaengeVon(message).isEmpty()) {
 					mitAnhang.add(message);
+				}
+				if (ohneText.contains(message.getId())) {
+					final String text = textVon(message);
+					if (!text.isEmpty()) {
+						// erfasst_at neu: ein schon geschriebenes Archiv kennt den
+						// Text nicht und gilt damit als veraltet (archivIstAktuell).
+						textErgaenzt += Database.update(
+								"UPDATE ticket_messages SET content = ?, erfasst_at = CURRENT_TIMESTAMP "
+										+ "WHERE ticket_id = ? AND message_id = ? AND COALESCE(content, '') = ''",
+								text, ticket.id(), message.getId());
+					}
 				}
 				if (ohneEmbeds.contains(message.getId())) {
 					final String embeds = embedsVon(message);
@@ -433,6 +450,10 @@ public class TranscriptRecorder extends ListenerAdapter {
 		if (ergaenzt > 0) {
 			System.out.println("Ticket " + ticket.id() + " (" + ticket.channelName() + "): bei "
 					+ ergaenzt + " Nachricht(en) die Embeds ergänzt.");
+		}
+		if (textErgaenzt > 0) {
+			System.out.println("Ticket " + ticket.id() + " (" + ticket.channelName() + "): bei "
+					+ textErgaenzt + " Nachricht(en) den Text ergänzt (Weiterleitung, Sticker, Umfrage).");
 		}
 		int neu = 0;
 		for (final Message message : fehlend) {
@@ -496,7 +517,7 @@ public class TranscriptRecorder extends ListenerAdapter {
 							+ "AND grund LIKE 'zu groß%'",
 					rs -> rs.getString(1), rowId.get()));
 			final List<Attachment> offen = new ArrayList<>();
-			for (final Attachment a : message.getAttachments()) {
+			for (final Attachment a : anhaengeVon(message)) {
 				if (zuGross.contains(a.getId())) {
 					continue;
 				}
@@ -585,13 +606,126 @@ public class TranscriptRecorder extends ListenerAdapter {
 				"UPDATE ticket_messages SET content = ?, embeds_json = CAST(? AS jsonb), "
 						+ "edited_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE edited_at END "
 						+ "WHERE message_id = ?",
-				message.getContentRaw(), embedsVon(message), message.isEdited(), message.getId());
+				textVon(message), embedsVon(message), message.isEdited(), message.getId());
+	}
+
+	// -----------------------------------------------------------------------
+	// Was ausser dem eigenen Text zu einer Nachricht gehoert
+	// -----------------------------------------------------------------------
+
+	/*
+	 * Anlass (Eigeninitiative 12.12.2026): 19 von 5307 Nachrichten von Menschen
+	 * standen ganz leer im Verlauf — ohne Text, Embed und Anhang. An den zwei
+	 * noch stehenden nachgesehen: eine weitergeleitete Nachricht (Discords
+	 * "Weiterleiten": Text, Anhaenge und Embeds stecken dann im Schnappschuss,
+	 * die Nachricht selbst ist leer) und ein Sticker. Die anderen 17 lagen in
+	 * schon geloeschten Tickets; was dort weitergeleitet wurde, steht in
+	 * keinem Archiv.
+	 */
+
+	/** Die Schnappschuesse einer weitergeleiteten Nachricht; sonst leer. */
+	private static List<net.dv8tion.jda.api.entities.messages.MessageSnapshot> weitergeleitetes(Message message) {
+		try {
+			final List<net.dv8tion.jda.api.entities.messages.MessageSnapshot> s = message.getMessageSnapshots();
+			return s == null ? List.of() : s;
+		} catch (final RuntimeException e) {
+			return List.of();
+		}
+	}
+
+	/** Eigene Anhaenge und die einer weitergeleiteten Nachricht. */
+	static List<Attachment> anhaengeVon(Message message) {
+		final List<Attachment> alle = new ArrayList<>();
+		if (message.getAttachments() != null) {
+			alle.addAll(message.getAttachments());
+		}
+		for (final net.dv8tion.jda.api.entities.messages.MessageSnapshot s : weitergeleitetes(message)) {
+			if (s.getAttachments() != null) {
+				alle.addAll(s.getAttachments());
+			}
+		}
+		return alle;
+	}
+
+	/**
+	 * Der Text fuer den Verlauf: der eigene, dazu Weitergeleitetes, Sticker und
+	 * Umfrage. Ein Fehler beim Lesen der Zusaetze darf den eigenen Text nicht
+	 * kosten.
+	 */
+	static String textVon(Message message) {
+		final String eigener = message.getContentRaw();
+		try {
+			final List<String> weiter = new ArrayList<>();
+			for (final net.dv8tion.jda.api.entities.messages.MessageSnapshot s : weitergeleitetes(message)) {
+				weiter.add(textMit(s.getContentRaw(), List.of(), stickerNamen(s.getStickers()), null));
+			}
+			String umfrage = null;
+			final net.dv8tion.jda.api.entities.messages.MessagePoll poll = message.getPoll();
+			if (poll != null && poll.getQuestion() != null) {
+				final List<String> antworten = new ArrayList<>();
+				if (poll.getAnswers() != null) {
+					for (final var a : poll.getAnswers()) {
+						antworten.add(a.getText());
+					}
+				}
+				umfrage = poll.getQuestion().getText() + (antworten.isEmpty() ? "" : " — " + String.join(" / ", antworten));
+			}
+			return textMit(eigener, weiter, stickerNamen(message.getStickers()), umfrage);
+		} catch (final RuntimeException e) {
+			System.err.println("Zusätze von Nachricht " + message.getId() + " nicht lesbar: " + e);
+			return eigener == null ? "" : eigener;
+		}
+	}
+
+	private static List<String> stickerNamen(List<net.dv8tion.jda.api.entities.sticker.StickerItem> sticker) {
+		final List<String> namen = new ArrayList<>();
+		if (sticker != null) {
+			for (final net.dv8tion.jda.api.entities.sticker.StickerItem s : sticker) {
+				namen.add(s.getName());
+			}
+		}
+		return namen;
+	}
+
+	/** Marke vor weitergeleitetem Text; steht allein, wenn nur Anhaenge weitergeleitet wurden. */
+	static final String WEITERGELEITET = "↪ Weitergeleitet";
+
+	/**
+	 * Setzt den Verlaufstext zusammen. Ohne Zusaetze kommt der eigene Text
+	 * unveraendert zurueck.
+	 *
+	 * @param weitergeleitet je Schnappschuss dessen Text (leer, wenn er nur Anhaenge trug)
+	 */
+	static String textMit(String eigener, List<String> weitergeleitet, List<String> sticker, String umfrage) {
+		final List<String> teile = new ArrayList<>();
+		if (eigener != null && !eigener.isEmpty()) {
+			teile.add(eigener);
+		}
+		for (final String w : weitergeleitet) {
+			teile.add(w == null || w.isEmpty() ? WEITERGELEITET : WEITERGELEITET + ":\n" + w);
+		}
+		for (final String s : sticker) {
+			teile.add("[Sticker: " + s + "]");
+		}
+		if (umfrage != null && !umfrage.isEmpty()) {
+			teile.add("[Umfrage: " + umfrage + "]");
+		}
+		return String.join("\n", teile);
 	}
 
 	/** Die Embeds als JSON; ein Fehler dabei darf die Nachricht nicht kosten. */
 	private static String embedsVon(Message message) {
 		try {
-			return Einbettungen.alsJson(message.getEmbeds());
+			final List<net.dv8tion.jda.api.entities.MessageEmbed> alle = new ArrayList<>();
+			if (message.getEmbeds() != null) {
+				alle.addAll(message.getEmbeds());
+			}
+			for (final net.dv8tion.jda.api.entities.messages.MessageSnapshot s : weitergeleitetes(message)) {
+				if (s.getEmbeds() != null) {
+					alle.addAll(s.getEmbeds());
+				}
+			}
+			return Einbettungen.alsJson(alle);
 		} catch (final RuntimeException e) {
 			System.err.println("Embeds von Nachricht " + message.getId() + " nicht lesbar: " + e);
 			return null;
