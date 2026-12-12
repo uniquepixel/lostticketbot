@@ -160,10 +160,17 @@ class VerlaufNachholenTest {
 			assertEquals(null, embedsJson(ticketId, text.getId()), "Eine Nachricht ohne Embed bekommt keins");
 
 			// Der Altbestand: Zeile ohne Embeds, dazu faelschlich "bearbeitet".
-			Database.update("UPDATE ticket_messages SET embeds_json = NULL, edited_at = CURRENT_TIMESTAMP "
-					+ "WHERE ticket_id = ?", ticketId);
+			// Dazu ein Archiv, das das Embed nicht kennt.
+			Database.update("UPDATE ticket_messages SET embeds_json = NULL, edited_at = CURRENT_TIMESTAMP, "
+					+ "erfasst_at = NULL WHERE ticket_id = ?", ticketId);
+			Database.update("INSERT INTO transcript_archives (ticket_id, storage_channel_id, storage_message_id, archived_at) "
+					+ "VALUES (?, ?, ?, LOCALTIMESTAMP)", ticketId, eigener.getId(), "1");
+			org.junit.jupiter.api.Assertions.assertTrue(TranscriptArchiver.archivIstAktuell(ticketId));
+			schlafe(50);
 			recorder.nachholen(guild);
 			assertNotNull(embedsJson(ticketId, embed.getId()), "Der Abgleich hat das Embed nicht nachgetragen");
+			org.junit.jupiter.api.Assertions.assertFalse(TranscriptArchiver.archivIstAktuell(ticketId),
+					"Das Archiv ohne das nachgetragene Embed gilt noch als aktuell — beim Löschen fehlte es");
 			assertEquals(0, Database.count(
 					"SELECT COUNT(*) FROM ticket_messages WHERE ticket_id = ? AND edited_at IS NOT NULL", ticketId),
 					"Die falsche Bearbeitet-Marke steht noch");

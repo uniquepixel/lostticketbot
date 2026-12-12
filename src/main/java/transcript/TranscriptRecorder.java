@@ -430,8 +430,11 @@ public class TranscriptRecorder extends ListenerAdapter {
 				if (ohneEmbeds.contains(message.getId())) {
 					final String embeds = embedsVon(message);
 					if (embeds != null) {
+						// erfasst_at neu wie beim Text (Eigeninitiative 12.12.2026):
+						// sonst kaeme ein nach dem Archiv nachgetragenes Embed beim
+						// Loeschen nicht mehr ins Archiv.
 						ergaenzt += Database.update(
-								"UPDATE ticket_messages SET embeds_json = CAST(? AS jsonb) "
+								"UPDATE ticket_messages SET embeds_json = CAST(? AS jsonb), erfasst_at = CURRENT_TIMESTAMP "
 										+ "WHERE ticket_id = ? AND message_id = ? AND embeds_json IS NULL",
 								embeds, ticket.id(), message.getId());
 					}
