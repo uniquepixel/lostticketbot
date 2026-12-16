@@ -118,6 +118,9 @@ class KnopfLogikTest {
 		Database.update("DELETE FROM tickets WHERE guild_id = ?", guildId);
 		Database.update("DELETE FROM panel_roles WHERE panel_id IN (SELECT id FROM panels WHERE guild_id = ?)", guildId);
 		Database.update("DELETE FROM panels WHERE guild_id = ?", guildId);
+		// GuildConfigDao.get legt die Zeile beim ersten Lesen an; ohne dieses DELETE blieb
+		// je Test eine "test-knoepfe-…"-Zeile in der echten Datenbank liegen (41 bis 16.12.2026).
+		Database.update("DELETE FROM guild_config WHERE guild_id = ?", guildId);
 	}
 
 	private Guild serverMit(TextChannel ticketKanal) {
