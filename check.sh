@@ -178,7 +178,7 @@ if [ -n "${TK}" ]; then
     LEICHEN=$(sql "SELECT id, channel_id, channel_name, status FROM tickets WHERE status <> 'deleted' AND guild_id <> '1283191994767642715' ORDER BY id")
     while IFS="|" read -r tid kanal name status; do
         [ -z "${kanal}" ] && continue
-        CODE=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bot ${TK}" "https://discord.com/api/v10/channels/${kanal}")
+        CODE=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H @<(printf 'Authorization: Bot %s\n' "${TK}") "https://discord.com/api/v10/channels/${kanal}")
         if [ "${CODE}" != "200" ]; then
             printf '  id %-4s %-32s steht noch als "%s"\n' "${tid}" "${name}" "${status}"
             GEFUNDEN=$((GEFUNDEN + 1))
@@ -204,7 +204,7 @@ if [ -n "${TK}" ]; then
         # dort "unbekannt". Deshalb 25 s und ein zweiter Versuch, wie in wache.sh.
         N=""
         for _versuch in 1 2; do
-            N=$(curl -s -m 25 -H "Authorization: Bot ${TK}" "https://discord.com/api/v10/guilds/${g%%:*}/channels" \
+            N=$(curl -s -m 25 -H @<(printf 'Authorization: Bot %s\n' "${TK}") "https://discord.com/api/v10/guilds/${g%%:*}/channels" \
                 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))' 2>/dev/null)
             [ -n "${N}" ] && break
         done
@@ -225,7 +225,7 @@ printf '  Platte       %s\n' "${PLATTE:-unbekannt}"
 
 if [ -n "${TK}" ]; then
     for GUILD in 733857906117574717 1108449987827876022; do
-        DA=$(curl -s -m 10 -H "Authorization: Bot ${TK}" \
+        DA=$(curl -s -m 10 -H @<(printf 'Authorization: Bot %s\n' "${TK}") \
             "https://discord.com/api/v10/guilds/${GUILD}/members/${TICKET_TOOL}" \
             | grep -c '"user"' || true)
         NAME=$([ "${GUILD}" = "733857906117574717" ] && echo "LOST Family" || echo "LOST Bewerbungen")
