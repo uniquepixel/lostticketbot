@@ -21,6 +21,7 @@ import net.dv8tion.jda.api.events.channel.ChannelDeleteEvent;
 import net.dv8tion.jda.api.events.session.ReadyEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import transcript.TranscriptArchiver;
+import util.DiscordLog;
 
 /**
  * Merkt, wenn ein Ticketkanal in Discord von Hand geloescht wird.
@@ -209,7 +210,7 @@ public class TicketKanalWaechter extends ListenerAdapter {
 				rette(guild, ticket, werHatGeloescht(guild, ticket.channelId(), 1));
 				continue;
 			}
-			System.out.println("Abgleich: Kanal zu Ticket " + ticket.channelName()
+			DiscordLog.zeile(guild.getId(), "Abgleich: Kanal zu Ticket " + ticket.channelName()
 					+ " (id " + ticket.id() + ") gibt es nicht mehr.");
 			rette(guild, ticket, werHatGeloescht(guild, ticket.channelId(), 1));
 		}
@@ -261,7 +262,7 @@ public class TicketKanalWaechter extends ListenerAdapter {
 
 			TicketDao.markDeleted(ticket.id());
 
-			System.out.println("Ticketkanal " + ticket.channelName() + " (id " + ticket.id()
+			DiscordLog.zeile(guild.getId(), "Ticketkanal " + ticket.channelName() + " (id " + ticket.id()
 					+ ") wurde in Discord gelöscht"
 					+ (von == null ? "" : " von " + von.name())
 					+ " — Verlauf gesichert, Status steht auf 'deleted'.");

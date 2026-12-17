@@ -93,6 +93,40 @@ public final class DiscordLog {
 		jda = jdaInstanz;
 	}
 
+	/**
+	 * Server, deren Meldungen nur ins Journal gehen, nicht in den Log-Kanal.
+	 *
+	 * Gedacht fuer den Testserver: der laufende Bot ist auch dort und sieht
+	 * jede Kanal-Loeschung der Testsuite mit. Bis 17.12.2026 stammte dadurch
+	 * gut die Haelfte aller Nachrichten im Log-Kanal (329 von 600 in vier
+	 * Wochen) aus Testlaeufen. Kommagetrennte IDs aus
+	 * {@code TICKETBOT_LOG_STILLE_GUILDS}; leer = alles geht in den Kanal.
+	 */
+	static volatile java.util.Set<String> stilleGuilds = leseStille(System.getenv("TICKETBOT_LOG_STILLE_GUILDS"));
+
+	static java.util.Set<String> leseStille(String wert) {
+		if (wert == null || wert.isBlank()) {
+			return java.util.Set.of();
+		}
+		final java.util.Set<String> ids = new java.util.HashSet<>();
+		for (final String teil : wert.split(",")) {
+			if (!teil.isBlank()) {
+				ids.add(teil.trim());
+			}
+		}
+		return java.util.Set.copyOf(ids);
+	}
+
+	/**
+	 * Eine Zeile zu einem Server: geht bei stillen Servern nur ins Journal,
+	 * sonst wie {@code System.out.println} auch in den Log-Kanal.
+	 */
+	public static void zeile(String guildId, String text) {
+		final PrintStream journal = originalOut;
+		final boolean still = an && journal != null && guildId != null && stilleGuilds.contains(guildId);
+		(still ? journal : System.out).println(text);
+	}
+
 	// -----------------------------------------------------------------------
 
 	/** Schreibt durch und sammelt nebenbei ganze Zeilen ein. */
@@ -318,6 +352,7 @@ public final class DiscordLog {
 		uhr = System::currentTimeMillis;
 		an = true;
 		originalErr = System.err;
+		originalOut = System.out;
 	}
 
 	static boolean istAn() {

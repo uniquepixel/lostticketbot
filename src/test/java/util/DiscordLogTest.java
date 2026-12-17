@@ -191,4 +191,41 @@ class DiscordLogTest {
 		// Ein Verbindungsabbruch ist kein Stopp: dann wird weiter versucht.
 		assertFalse(DiscordLog.faehrtHerunter(net.dv8tion.jda.api.JDA.Status.ATTEMPTING_TO_RECONNECT));
 	}
+
+	@Test
+	@DisplayName("Stille Server: Liste aus der Umgebung, leer heißt keiner")
+	void stilleGuildsLesen() {
+		assertTrue(DiscordLog.leseStille(null).isEmpty());
+		assertTrue(DiscordLog.leseStille("  ").isEmpty());
+		assertEquals(java.util.Set.of("1283191994767642715"), DiscordLog.leseStille("1283191994767642715"));
+		assertEquals(java.util.Set.of("1", "2"), DiscordLog.leseStille(" 1, 2 ,,"));
+	}
+
+	@Test
+	@DisplayName("Stiller Server geht nur ins Journal, andere auch in den Kanal")
+	void zeileStillNurJournal() {
+		final java.io.PrintStream vorher = System.out;
+		final java.io.ByteArrayOutputStream journal = new java.io.ByteArrayOutputStream();
+		final java.io.ByteArrayOutputStream kanal = new java.io.ByteArrayOutputStream();
+		final java.util.Set<String> stillVorher = DiscordLog.stilleGuilds;
+		try {
+			// Wie nach setup(): originalOut = Journal, System.out = Abzweig zum Kanal.
+			System.setOut(new java.io.PrintStream(journal, true, java.nio.charset.StandardCharsets.UTF_8));
+			DiscordLog.fuerTestZuruecksetzen();
+			System.setOut(new java.io.PrintStream(kanal, true, java.nio.charset.StandardCharsets.UTF_8));
+			DiscordLog.stilleGuilds = java.util.Set.of("42");
+			DiscordLog.zeile("42", "testserver");
+			DiscordLog.zeile("7", "produktiv");
+			DiscordLog.zeile(null, "ohne");
+		} finally {
+			System.setOut(vorher);
+			DiscordLog.stilleGuilds = stillVorher;
+			DiscordLog.fuerTestZuruecksetzen();
+		}
+		final String j = journal.toString(java.nio.charset.StandardCharsets.UTF_8);
+		final String k = kanal.toString(java.nio.charset.StandardCharsets.UTF_8);
+		assertTrue(j.contains("testserver"), j);
+		assertFalse(k.contains("testserver"), "Testserver-Zeile darf nicht in den Kanal: " + k);
+		assertTrue(k.contains("produktiv") && k.contains("ohne"), k);
+	}
 }
