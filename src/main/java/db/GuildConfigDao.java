@@ -28,4 +28,16 @@ public final class GuildConfigDao {
 		ensure(guildId);
 		Database.update("UPDATE guild_config SET global_max_open_tickets = ? WHERE guild_id = ?", limit, guildId);
 	}
+
+	/** @return {@code true}, wenn die Warnung vor der 500-Kanäle-Grenze noch nicht vermerkt war. */
+	public static boolean kanalwarnungVermerken(String guildId) {
+		ensure(guildId);
+		return Database.update("UPDATE guild_config SET kanalwarnung_am = CURRENT_TIMESTAMP "
+				+ "WHERE guild_id = ? AND kanalwarnung_am IS NULL", guildId) > 0;
+	}
+
+	public static void kanalwarnungZuruecknehmen(String guildId) {
+		Database.update("UPDATE guild_config SET kanalwarnung_am = NULL "
+				+ "WHERE guild_id = ? AND kanalwarnung_am IS NOT NULL", guildId);
+	}
 }

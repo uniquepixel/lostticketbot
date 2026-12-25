@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS guild_config (
 COMMENT ON COLUMN guild_config.global_max_open_tickets IS
     'Serverweites Limit offener Tickets pro Nutzer, 0 = unbegrenzt. Wirkt zusätzlich zu panels.max_open_per_user; die kleinere Zahl gewinnt.';
 
+-- Wann zuletzt vor Discords Grenze von 500 Kanaelen gewarnt wurde (seit
+-- 25.12.2026). NULL = noch nicht bzw. seither wieder deutlich darunter.
+ALTER TABLE guild_config ADD COLUMN IF NOT EXISTS kanalwarnung_am TIMESTAMP;
+
 -- ---------------------------------------------------------------------------
 -- Panels = Ticket-Typen
 -- ---------------------------------------------------------------------------

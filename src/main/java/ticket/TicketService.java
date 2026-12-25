@@ -35,9 +35,6 @@ import transcript.TranscriptArchiver;
  */
 public final class TicketService {
 
-	/** Discords hartes Limit an Kanälen je Kategorie. */
-	private static final int CHANNELS_PER_CATEGORY = 50;
-
 	private static final EnumSet<Permission> TICKET_ACCESS = EnumSet.of(
 			Permission.VIEW_CHANNEL,
 			Permission.MESSAGE_SEND,
@@ -153,6 +150,7 @@ public final class TicketService {
 		final Ticket ticket = mitDbWiederholung(() -> TicketDao.byId(ticketId)).orElseThrow(
 				() -> new Database.DatabaseException("Ticket " + ticketId + " direkt nach dem Anlegen weg", null));
 
+		Zielkategorie.warneVorServergrenze(guild);
 		return new OpenResult(ticket, channel, null);
 	}
 
@@ -213,12 +211,15 @@ public final class TicketService {
 		}
 	}
 
+	private static final String SERVER_VOLL = "Der Server hat Discords Höchstzahl von 500 Kanälen erreicht, "
+			+ "deshalb kann gerade kein Ticket angelegt werden. Bitte versuch es später noch einmal oder gib der "
+			+ "Orga Bescheid.";
+
 	/** Was der Klickende liest, wenn Discord den Kanal verweigert. */
 	static String fehlertextAnlegen(RuntimeException e) {
 		if (e instanceof final ErrorResponseException ere
 				&& ere.getErrorResponse() == ErrorResponse.MAX_CHANNELS) {
-			return "Der Server hat Discords Höchstzahl von 500 Kanälen erreicht, deshalb kann gerade "
-					+ "kein Ticket angelegt werden. Bitte gib der Orga Bescheid.";
+			return SERVER_VOLL;
 		}
 		return "Der Kanal konnte nicht angelegt werden: " + e.getMessage();
 	}
@@ -273,6 +274,14 @@ public final class TicketService {
 			}
 		}
 
+		// Vorab, damit niemand umsonst ein Formular ausfüllt oder eine Nummer
+		// verbraucht. Die Zeile braucht es trotzdem — das Team muss es erfahren.
+		if (Zielkategorie.serverVoll(guild)) {
+			System.err.println("Ticket konnte nicht angelegt werden (" + panel.name() + ", "
+					+ opener.getUser().getName() + "): der Server hat 500 Kanäle.");
+			return Optional.of(SERVER_VOLL);
+		}
+
 		return Optional.empty();
 	}
 
@@ -291,8 +300,32 @@ public final class TicketService {
 	}
 
 	private static TextChannel createChannel(Guild guild, Panel panel, Member opener, String name) {
-		final Category category = resolveCategory(guild, panel.categoryOpened());
+		// Sagt Discord "Kategorie voll", obwohl der Cache noch Platz sah (jemand
+		// hat gerade von Hand etwas hineingeschoben), einmal neu wählen. Klappt
+		// auch das nicht, ohne Kategorie: ein falsch einsortiertes Ticket ist ein
+		// Ärgernis, ein nicht existierendes ein verlorener Bewerber.
+		for (int versuch = 0; versuch < 2; versuch++) {
+			final Zielkategorie.Platz platz = Zielkategorie.fuerNeuenKanal(guild, panel.categoryOpened());
+			try {
+				final TextChannel kanal = createChannel(guild, panel, opener, name, platz.kategorie());
+				platz.vergeben(kanal);
+				return kanal;
+			} catch (final RuntimeException e) {
+				if (!Zielkategorie.kategorieVoll(e)) {
+					platz.freigeben();
+					throw e;
+				}
+				platz.discordSagtVoll();
+				System.out.println("Discord meldet Kategorie '" + platz.kategorie().getName()
+						+ "' als voll — neuer Versuch für " + name + ".");
+			}
+		}
+		System.err.println("Ticket " + name + " landet ohne Kategorie: Discord meldete zweimal eine volle Kategorie.");
+		return createChannel(guild, panel, opener, name, null);
+	}
 
+	private static TextChannel createChannel(Guild guild, Panel panel, Member opener, String name,
+			Category category) {
 		ChannelAction<TextChannel> action = guild.createTextChannel(name);
 		if (category != null) {
 			action = action.setParent(category);
@@ -317,54 +350,6 @@ public final class TicketService {
 		}
 
 		return action.reason("Ticket für " + opener.getUser().getName()).complete();
-	}
-
-	/**
-	 * Sucht die Zielkategorie und weicht aus, wenn sie voll ist.
-	 *
-	 * Discord lässt nur 50 Kanäle je Kategorie zu. Der Bestand löst das mit
-	 * durchnummerierten Kategorien ("ANGENOMMEN 1" … "ANGENOMMEN 5"), die
-	 * offenbar von Hand gepflegt werden. Wir suchen deshalb bei voller
-	 * Kategorie automatisch nach einer gleichnamigen mit laufender Nummer.
-	 *
-	 * Findet sich keine, wird der Kanal ohne Kategorie angelegt statt das
-	 * Ticket scheitern zu lassen — ein falsch einsortiertes Ticket ist ein
-	 * Ärgernis, ein nicht existierendes ein verlorener Bewerber.
-	 */
-	private static Category resolveCategory(Guild guild, String categoryId) {
-		if (categoryId == null || categoryId.isBlank()) {
-			return null;
-		}
-		final Category configured = guild.getCategoryById(categoryId);
-		if (configured == null) {
-			System.err.println("Kategorie " + categoryId + " existiert nicht mehr — Ticket landet ohne Kategorie.");
-			return null;
-		}
-		if (configured.getChannels().size() < CHANNELS_PER_CATEGORY) {
-			return configured;
-		}
-
-		final String base = stripTrailingNumber(configured.getName());
-		for (final Category candidate : guild.getCategories()) {
-			if (candidate.getIdLong() == configured.getIdLong()) {
-				continue;
-			}
-			if (stripTrailingNumber(candidate.getName()).equalsIgnoreCase(base)
-					&& candidate.getChannels().size() < CHANNELS_PER_CATEGORY) {
-				System.out.println("Kategorie '" + configured.getName() + "' ist voll, weiche aus auf '"
-						+ candidate.getName() + "'.");
-				return candidate;
-			}
-		}
-
-		System.err.println("Kategorie '" + configured.getName()
-				+ "' ist voll und es gibt keine freie Folgekategorie — Ticket landet ohne Kategorie.");
-		return null;
-	}
-
-	/** "ANGENOMMEN 3" -> "ANGENOMMEN", damit Folgekategorien erkannt werden. */
-	static String stripTrailingNumber(String name) {
-		return name == null ? "" : name.replaceAll("\\s*\\d+\\s*$", "").trim();
 	}
 
 	// -----------------------------------------------------------------------
@@ -403,7 +388,7 @@ public final class TicketService {
 		// was Discords Ratenlimit gerade nicht zulässt, wird nachgezogen.
 		if (channel != null) {
 			kanalAngleichen(guild, ticket.id(), channel, ticket.ownerId(), false, newName,
-					resolveCategory(guild, panel.categoryClosed()), "Ticket geschlossen");
+					Zielkategorie.fuerVorhandenen(guild, panel.categoryClosed(), channel), "Ticket geschlossen");
 		}
 
 		// Discord hat schon umgestellt; ein kurzer Datenbank-Aussetzer soll
@@ -429,7 +414,7 @@ public final class TicketService {
 
 			if (channel != null) {
 				kanalAngleichen(guild, ticket.id(), channel, ticket.ownerId(), true, newName,
-						resolveCategory(guild, panel.categoryOpened()), "Ticket wieder geöffnet");
+						Zielkategorie.fuerVorhandenen(guild, panel.categoryOpened(), channel), "Ticket wieder geöffnet");
 			}
 
 			mitDbWiederholung(() -> {
@@ -566,7 +551,7 @@ public final class TicketService {
 	 * @return {@code true}, wenn alles erledigt ist
 	 */
 	static boolean kanalAngleichen(Guild guild, long ticketId, TextChannel channel, String ownerId, boolean offen,
-			String name, Category kategorie, String grund) {
+			String name, Zielkategorie.Platz platz, String grund) {
 		boolean fertig = true;
 
 		// 1. Rechte zuerst: sie sind das, was zaehlt (wer darf schreiben), und
@@ -595,8 +580,9 @@ public final class TicketService {
 		final boolean nameAendern = name != null && !name.equals(channel.getName());
 		final long warten = nameAendern ? umbenennenMoeglichIn(channel.getId()) : 0L;
 		final Category jetzt = channel.getParentCategory();
-		final boolean verschieben = kategorie != null && (jetzt == null
-				|| !stripTrailingNumber(jetzt.getName()).equalsIgnoreCase(stripTrailingNumber(kategorie.getName())));
+		final Category kategorie = platz.kategorie();
+		final boolean verschieben = kategorie != null
+				&& (jetzt == null || jetzt.getIdLong() != kategorie.getIdLong());
 		final boolean nameJetzt = nameAendern && warten == 0L;
 		if (nameJetzt || verschieben) {
 			TextChannelManager manager = channel.getManager();
@@ -612,13 +598,20 @@ public final class TicketService {
 					umbenennungVermerken(channel.getId());
 				}
 			} catch (final RuntimeException e) {
-				if (!fristAbgelaufen(e)) {
+				if (Zielkategorie.kategorieVoll(e)) {
+					// Das Schließen selbst darf daran nicht scheitern; das
+					// Nachziehen sucht sich dann einen anderen Platz.
+					platz.discordSagtVoll();
+					System.out.println("Kanal " + channel.getName() + " (Ticket " + ticketId + "): Kategorie '"
+							+ kategorie.getName() + "' ist voll — wird nachgezogen.");
+				} else if (fristAbgelaufen(e)) {
+					System.err.println("Kanal " + channel.getName() + " (Ticket " + ticketId + "): Discord lässt ihn "
+							+ "gerade nicht umbenennen/verschieben (Ratenlimit) — wird nachgezogen.");
+					if (nameJetzt) {
+						umbenennenGesperrtVermerken(channel.getId());
+					}
+				} else {
 					throw e;
-				}
-				System.err.println("Kanal " + channel.getName() + " (Ticket " + ticketId + "): Discord lässt ihn "
-						+ "gerade nicht umbenennen/verschieben (Ratenlimit) — wird nachgezogen.");
-				if (nameJetzt) {
-					umbenennenGesperrtVermerken(channel.getId());
 				}
 				fertig = false;
 			}
@@ -654,10 +647,10 @@ public final class TicketService {
 	 * Anfrage ohnehin wieder anfasst. Hier wird nach der Frist abgebrochen und
 	 * die Anfrage aus der Warteschlange genommen.
 	 */
-	static void mitFrist(net.dv8tion.jda.api.requests.RestAction<?> aktion) {
-		final java.util.concurrent.CompletableFuture<?> zukunft = aktion.submit();
+	static <T> T mitFrist(net.dv8tion.jda.api.requests.RestAction<T> aktion) {
+		final java.util.concurrent.CompletableFuture<T> zukunft = aktion.submit();
 		try {
-			zukunft.get(umbenennenFristMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+			return zukunft.get(umbenennenFristMs, java.util.concurrent.TimeUnit.MILLISECONDS);
 		} catch (final java.util.concurrent.TimeoutException e) {
 			zukunft.cancel(true);
 			throw new java.util.concurrent.CompletionException(e);
@@ -748,7 +741,8 @@ public final class TicketService {
 			final boolean offen = ticket.get().isOpen();
 			final boolean fertig = kanalAngleichenOhnePlanen(guild, ticketId, channel, ticket.get().ownerId(), offen,
 					ticket.get().channelName(),
-					resolveCategory(guild, offen ? panel.categoryOpened() : panel.categoryClosed()));
+					Zielkategorie.fuerVorhandenen(guild, offen ? panel.categoryOpened() : panel.categoryClosed(),
+							channel));
 			if (fertig) {
 				System.out.println("Kanal von Ticket " + ticketId + " nachgezogen („" + ticket.get().channelName()
 						+ "“).");
@@ -766,10 +760,10 @@ public final class TicketService {
 
 	/** {@link #kanalAngleichen} ohne neues Planen — das macht {@link #nachziehen} selbst. */
 	private static boolean kanalAngleichenOhnePlanen(Guild guild, long ticketId, TextChannel channel, String ownerId,
-			boolean offen, String name, Category kategorie) {
+			boolean offen, String name, Zielkategorie.Platz platz) {
 		NUR_PRUEFEN.set(Boolean.TRUE);
 		try {
-			return kanalAngleichen(guild, ticketId, channel, ownerId, offen, name, kategorie, "Nachgezogen");
+			return kanalAngleichen(guild, ticketId, channel, ownerId, offen, name, platz, "Nachgezogen");
 		} finally {
 			NUR_PRUEFEN.remove();
 		}
