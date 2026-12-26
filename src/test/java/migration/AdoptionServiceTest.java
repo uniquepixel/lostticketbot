@@ -30,7 +30,7 @@ class AdoptionServiceTest {
 
 	private static Panel panel(long id, String name, String open, String closed) {
 		return new Panel(id, "g", name, true, null, null, open, closed, 0, 4,
-				null, null, null, null, 1, 0, false, null, false, false);
+				null, null, null, null, 1, 0, false, null, false, false, false, null);
 	}
 
 	/** Panels des Bewerbungsservers, so wie sie im Seed stehen. */
@@ -167,9 +167,9 @@ class AdoptionServiceTest {
 	void panelAusTypErkennen() {
 		final List<Panel> mitTiteln = List.of(
 				new Panel(1, "g", "Rh17", true, null, null, "th17-{count}", "th17-closed-{count}",
-						0, 4, null, "Rathaus 17", "Rathaus 17", null, 1, 0, false, null, false, false),
+						0, 4, null, "Rathaus 17", "Rathaus 17", null, 1, 0, false, null, false, false, false, null),
 				new Panel(2, "g", "CR-lost", true, null, null, "lost-cr-{count}", "lost-cr-closed-{count}",
-						0, 4, null, "LOST - Clash Royale Clan", null, null, 1, 0, false, null, false, false));
+						0, 4, null, "LOST - Clash Royale Clan", null, null, 1, 0, false, null, false, false, false, null));
 
 		// Genau die Embed-Beschreibung, die im echten Ticket th17-0449 steht.
 		assertEquals("Rh17", AdoptionService.panelAusTyp(mitTiteln, "Rathaus 17").orElseThrow().name());

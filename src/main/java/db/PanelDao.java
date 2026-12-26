@@ -82,5 +82,5 @@ public final class PanelDao {
 			"name_pattern_open", "name_pattern_closed", "counter", "counter_padding",
 			"welcome_text", "welcome_embed_title", "welcome_embed_text", "log_channel_id",
 			"max_open_per_user", "cooldown_seconds", "close_on_owner_leave",
-			"owner_leave_message", "dm_on_open", "dm_on_close");
+			"owner_leave_message", "dm_on_open", "dm_on_close", "verify_enabled", "verify_role_id");
 }

@@ -209,6 +209,8 @@ public final class VerwaltungEndpoints {
 		m.put("owner_leave_message", p.ownerLeaveMessage());
 		m.put("dm_on_open", p.dmOnOpen());
 		m.put("dm_on_close", p.dmOnClose());
+		m.put("verify_enabled", p.verifyEnabled());
+		m.put("verify_role_id", p.verifyRoleId());
 		m.put("next_name", p.renderName(false, p.counter() + 1, "name"));
 		m.put("support", PanelDao.supportRoles(p.id()));
 		m.put("ping", PanelDao.pingRoles(p.id()));

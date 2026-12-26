@@ -143,6 +143,7 @@ class CommandRegistryTest extends SlashBasis {
 		soll.put("ticket/hinzufuegen", List.of("user:USER!"));
 		soll.put("ticket/entfernen", List.of("user:USER!"));
 		soll.put("ticket/umbenennen", List.of("name:STRING!"));
+		soll.put("ticket/verifizierung", List.of());
 		soll.put("ticket/wiedereroeffnen", List.of());
 		soll.put("ticket/loeschen", List.of());
 		soll.put("ticket/info", List.of());
@@ -258,7 +259,8 @@ class CommandRegistryTest extends SlashBasis {
 						optionen.add(Attrappen.option(o.getName(), o.getType(), wertFuer(o, menu, ticketId)));
 					}
 				}
-				// (loeschen fragt absichtlich in Fehlerrot nach.)
+				// (loeschen fragt absichtlich in Fehlerrot nach; verifizierung lehnt das hier geschlossene
+				// Ticket ab – den offenen Fall prüft verify.VerifizierungTest.)
 				// Rahmen je Befehl: freigeben braucht eine bestehende Betreuung, beanspruchen keine
 				TicketDao.setClaim(ticketId, s.getName().equals("freigeben") ? TEAMLER : null);
 				final SlashCommandInteractionEvent e = Attrappen.slash(p, c.getName(), s.getName(), optionen, guild,
@@ -267,7 +269,8 @@ class CommandRegistryTest extends SlashBasis {
 				final String wo = c.getName() + "/" + s.getName() + ":\n" + p;
 				assertFalse(p.enthaelt("Unbekannter Unterbefehl"), wo);
 				assertTrue(p.enthaelt("ereignis.deferReply"), "der Handler muss antworten oder quittieren — " + wo);
-				assertFalse(p.enthaelt("#FEHLER") && !s.getName().equals("loeschen"), "mit gültigen Pflichtoptionen darf kein Fehler kommen — " + wo);
+				assertFalse(p.enthaelt("#FEHLER") && !s.getName().equals("loeschen")
+						&& !s.getName().equals("verifizierung"), "mit gültigen Pflichtoptionen darf kein Fehler kommen — " + wo);
 				geprueft++;
 			}
 		}
