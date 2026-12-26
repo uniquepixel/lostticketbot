@@ -178,6 +178,9 @@ public final class Verwaltung {
 					|| f == PanelCommand.Field.KATEGORIE_GESCHLOSSEN || f == PanelCommand.Field.LOG_KANAL)) {
 				wert = idOderFehler((String) wert, f == PanelCommand.Field.LOG_KANAL ? "Kanal" : "Kategorie");
 			}
+			if (wert != null && f == PanelCommand.Field.VERIFIZIERT_ROLLE) {
+				wert = idOderFehler((String) wert, "Rolle");
+			}
 			pruefeFeld(guild, f, wert);
 			geprueft.put(f, wert);
 		}
@@ -220,8 +223,59 @@ public final class Verwaltung {
 			case EMBED_TITEL -> laenge(wert, 256, "Der Titel");
 			case EMBED_TEXT -> laenge(wert, 4000, "Der Embed-Text");
 			case WEGGEGANGEN_TEXT -> laenge(wert, 1800, "Der Text");
+			case VERIFIZIERT_ROLLE -> {
+				if (wert != null) {
+					pruefeVerifiziertRolle(guild, (String) wert);
+				}
+			}
 			default -> {
 			}
+		}
+	}
+
+	/**
+	 * Rechte, die eine Rolle NICHT haben darf, wenn der Bot sie nach dem Verifizieren
+	 * selbst vergibt. Das Verifizieren löst jeder Bewerber selbst aus – ist hier aus
+	 * Versehen eine Team-Rolle eingetragen, hätte jeder Bewerber sie nach einem
+	 * Knopfdruck.
+	 */
+	static final java.util.EnumSet<net.dv8tion.jda.api.Permission> VERBOTEN_FUER_VERIFIZIERT = java.util.EnumSet.of(
+			net.dv8tion.jda.api.Permission.ADMINISTRATOR, net.dv8tion.jda.api.Permission.MANAGE_SERVER,
+			net.dv8tion.jda.api.Permission.MANAGE_ROLES, net.dv8tion.jda.api.Permission.MANAGE_CHANNEL,
+			net.dv8tion.jda.api.Permission.MANAGE_PERMISSIONS, net.dv8tion.jda.api.Permission.MANAGE_WEBHOOKS,
+			net.dv8tion.jda.api.Permission.KICK_MEMBERS, net.dv8tion.jda.api.Permission.BAN_MEMBERS,
+			net.dv8tion.jda.api.Permission.MODERATE_MEMBERS, net.dv8tion.jda.api.Permission.MESSAGE_MANAGE,
+			net.dv8tion.jda.api.Permission.MESSAGE_MENTION_EVERYONE, net.dv8tion.jda.api.Permission.NICKNAME_MANAGE,
+			net.dv8tion.jda.api.Permission.VIEW_AUDIT_LOGS, net.dv8tion.jda.api.Permission.MANAGE_GUILD_EXPRESSIONS,
+			net.dv8tion.jda.api.Permission.MANAGE_EVENTS, net.dv8tion.jda.api.Permission.MANAGE_THREADS,
+			net.dv8tion.jda.api.Permission.VOICE_MUTE_OTHERS, net.dv8tion.jda.api.Permission.VOICE_DEAF_OTHERS,
+			net.dv8tion.jda.api.Permission.VOICE_MOVE_OTHERS);
+
+	/** Wirft {@link Fehler}, wenn der Bot diese Rolle nicht nach dem Verifizieren vergeben darf. */
+	public static void pruefeVerifiziertRolle(Guild guild, String roleId) {
+		final Role r = guild.getRoleById(roleId);
+		if (r == null) {
+			throw new Fehler("Auf diesem Server gibt es keine Rolle mit der ID " + roleId + ".");
+		}
+		if (r.isPublicRole() || r.isManaged()) {
+			throw new Fehler("Die Rolle " + r.getName() + " kann der Bot nicht vergeben.");
+		}
+		final var zuViel = java.util.EnumSet.copyOf(VERBOTEN_FUER_VERIFIZIERT);
+		zuViel.retainAll(r.getPermissions());
+		if (!zuViel.isEmpty()) {
+			throw new Fehler("Die Rolle " + r.getName() + " hat Team-Rechte (" + zuViel.iterator().next().getName()
+					+ ") – die darf nicht jeder Bewerber per Knopf bekommen.");
+		}
+		// Rollen, die über der höchsten Rolle des Bots stehen, kann er nicht vergeben – und Team-Rollen
+		// stehen dort meist. Ohne Bot-Mitglied (Attrappe in Tests) entfällt die Probe.
+		Member selbst;
+		try {
+			selbst = guild.getSelfMember();
+		} catch (final RuntimeException e) {
+			selbst = null;
+		}
+		if (selbst != null && !selbst.canInteract(r)) {
+			throw new Fehler("Die Rolle " + r.getName() + " steht über der Rolle des Bots.");
 		}
 	}
 

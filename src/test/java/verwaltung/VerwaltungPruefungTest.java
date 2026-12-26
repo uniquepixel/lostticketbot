@@ -115,6 +115,6 @@ class VerwaltungPruefungTest {
 
 	private static Panel panel() {
 		return new Panel(7, "g", "Bewerbung", true, null, null, "t-{count}", "c-{count}", 0, 4,
-				null, null, null, null, 1, 0, false, null, false, false);
+				null, null, null, null, 1, 0, false, null, false, false, false, null);
 	}
 }

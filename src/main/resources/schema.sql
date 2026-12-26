@@ -337,3 +337,22 @@ CREATE INDEX IF NOT EXISTS idx_panels_guild        ON panels(guild_id, active);
 CREATE INDEX IF NOT EXISTS idx_menus_message       ON menus(message_id);
 CREATE INDEX IF NOT EXISTS idx_legacy_panel        ON legacy_transcripts(guild_id, panel_name);
 CREATE INDEX IF NOT EXISTS idx_legacy_owner        ON legacy_transcripts(owner_id);
+
+-- ---------------------------------------------------------------------------
+-- Verifizierung im Ticket (seit 26.12.2026, Auftrag ticket-verify)
+-- ---------------------------------------------------------------------------
+-- Bewerber verknüpfen ihren CoC-Account per Knopf + Formular im Ticket; geprüft
+-- und gespeichert wird im LOST Manager (POST /api/verknuepfen), nicht hier.
+-- Je Panel schaltbar, Vorgabe aus. Der API-Token des Spielers steht nirgends
+-- in dieser Datenbank.
+ALTER TABLE panels ADD COLUMN IF NOT EXISTS verify_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+-- Rolle, die der Bot bei Erfolg auf diesem Server vergibt (leer = keine).
+ALTER TABLE panels ADD COLUMN IF NOT EXISTS verify_role_id TEXT;
+
+-- Die Anleitung kommt je Ticket nur einmal von selbst (beim ersten Bild des
+-- Eröffners). Steht hier, damit das einen Neustart übersteht.
+CREATE TABLE IF NOT EXISTS ticket_verify_hint (
+    ticket_id  BIGINT PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE,
+    sent_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    message_id TEXT
+);

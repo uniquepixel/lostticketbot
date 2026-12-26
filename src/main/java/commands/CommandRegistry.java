@@ -106,7 +106,9 @@ public final class CommandRegistry {
 								new SubcommandData("wiedereroeffnen", "Geschlossenes Ticket wieder öffnen"),
 							new SubcommandData("loeschen",
 									"Kanal endgültig löschen — der Verlauf bleibt abrufbar"),
-								new SubcommandData("info", "Details zu diesem Ticket")),
+								new SubcommandData("info", "Details zu diesem Ticket"),
+								new SubcommandData("verifizierung",
+										"Anleitung + Knopf „Account verifizieren“ schicken (nur Team)")),
 
 				Commands.slash(ConfigCommand.NAME, "Serverweite Einstellungen und Sperrliste")
 						.setDefaultPermissions(DefaultMemberPermissions.enabledFor(Permission.MANAGE_SERVER))

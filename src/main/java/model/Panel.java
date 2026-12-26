@@ -33,7 +33,9 @@ public record Panel(
 		boolean closeOnOwnerLeave,
 		String ownerLeaveMessage,
 		boolean dmOnOpen,
-		boolean dmOnClose) {
+		boolean dmOnClose,
+		boolean verifyEnabled,
+		String verifyRoleId) {
 
 	public static Panel from(ResultSet rs) throws SQLException {
 		return new Panel(
@@ -56,7 +58,9 @@ public record Panel(
 				rs.getBoolean("close_on_owner_leave"),
 				rs.getString("owner_leave_message"),
 				rs.getBoolean("dm_on_open"),
-				rs.getBoolean("dm_on_close"));
+				rs.getBoolean("dm_on_close"),
+				rs.getBoolean("verify_enabled"),
+				rs.getString("verify_role_id"));
 	}
 
 	/**

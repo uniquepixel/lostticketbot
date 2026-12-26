@@ -637,7 +637,7 @@ public class TranscriptRecorder extends ListenerAdapter {
 	}
 
 	/** Eigene Anhaenge und die einer weitergeleiteten Nachricht. */
-	static List<Attachment> anhaengeVon(Message message) {
+	public static List<Attachment> anhaengeVon(Message message) {
 		final List<Attachment> alle = new ArrayList<>();
 		if (message.getAttachments() != null) {
 			alle.addAll(message.getAttachments());

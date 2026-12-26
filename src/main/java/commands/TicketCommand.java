@@ -62,8 +62,35 @@ public class TicketCommand extends ListenerAdapter {
 			case "wiedereroeffnen" -> reopen(event, ticket);
 			case "loeschen" -> delete(event, ticket);
 			case "info" -> info(event, ticket);
+			case "verifizierung" -> verifizierung(event, ticket);
 			default -> event.reply("Unbekannter Unterbefehl.").setEphemeral(true).queue();
 		}
+	}
+
+	/**
+	 * Schickt die Anleitung zur Verifizierung samt Knopf – auch in Panels, in denen sie nicht von
+	 * selbst kommt. Nur das Team (wie Wieder öffnen/Löschen): sonst könnte der Eröffner den
+	 * Kanal damit zuschütten.
+	 */
+	private void verifizierung(SlashCommandInteractionEvent event, Ticket ticket) {
+		if (!Visibility.darfVerwalten(event.getGuild(), ticket, event.getMember())) {
+			event.replyEmbeds(MessageUtil.error("Die Anleitung zur Verifizierung schickt das Team."))
+					.setEphemeral(true).queue();
+			return;
+		}
+		if (ticket.status() != Ticket.Status.OPEN) {
+			event.replyEmbeds(MessageUtil.error("Das Ticket ist geschlossen.")).setEphemeral(true).queue();
+			return;
+		}
+		if (!(event.getChannel() instanceof TextChannel kanal)) {
+			event.replyEmbeds(MessageUtil.error("Bitte im Ticketkanal selbst, nicht in einem Thread."))
+					.setEphemeral(true).queue();
+			return;
+		}
+		verify.Verifizierung.anleitungSenden(kanal, ticket);
+		util.DiscordLog.zeile(event.getGuild().getId(), "Verifizierung: Anleitung in " + kanal.getName()
+				+ " vom Team geschickt (" + event.getUser().getId() + ")");
+		event.replyEmbeds(MessageUtil.embed(null, "Anleitung geschickt.", 0x1ec45c)).setEphemeral(true).queue();
 	}
 
 	private void claim(SlashCommandInteractionEvent event, Ticket ticket) {

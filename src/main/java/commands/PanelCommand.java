@@ -45,6 +45,10 @@ public class PanelCommand extends ListenerAdapter {
 		WEGGEGANGEN_TEXT("owner_leave_message", Kind.TEXT),
 		DM_BEIM_OEFFNEN("dm_on_open", Kind.BOOL),
 		DM_BEIM_SCHLIESSEN("dm_on_close", Kind.BOOL),
+		/** Knopf „Account verifizieren“ im Ticket (seit 26.12.2026, Vorgabe aus). */
+		VERIFIZIERUNG("verify_enabled", Kind.BOOL),
+		/** Rolle, die der Bot nach erfolgreicher Verifizierung vergibt (leer = keine). */
+		VERIFIZIERT_ROLLE("verify_role_id", Kind.TEXT),
 		AKTIV("active", Kind.BOOL);
 
 		public enum Kind {
@@ -137,7 +141,8 @@ public class PanelCommand extends ListenerAdapter {
 				**Limit pro Nutzer:** %d · **Cooldown:** %ds
 				**Schließen wenn Eröffner geht:** %s
 				**Support-Rollen:** %s
-				**Ping-Rollen:** %s"""
+				**Ping-Rollen:** %s
+				**Verifizierung im Ticket:** %s"""
 				.formatted(
 						p.active() ? "ja" : "nein",
 						orDash(p.categoryOpened()), orDash(p.categoryClosed()),
@@ -147,7 +152,10 @@ public class PanelCommand extends ListenerAdapter {
 						p.maxOpenPerUser(), p.cooldownSeconds(),
 						p.closeOnOwnerLeave() ? "ja" : "nein",
 						mentionRoles(PanelDao.supportRoles(p.id())),
-						mentionRoles(PanelDao.pingRoles(p.id())));
+						mentionRoles(PanelDao.pingRoles(p.id())),
+						p.verifyEnabled()
+								? "an" + (p.verifyRoleId() == null ? " (ohne Rolle)" : " → <@&" + p.verifyRoleId() + ">")
+								: "aus");
 		event.replyEmbeds(MessageUtil.embed("Panel " + p.name(), text, 0x1ec45c)).setEphemeral(true).queue();
 	}
 

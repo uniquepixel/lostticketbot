@@ -17,7 +17,7 @@ class PanelNameTest {
 
 	private static Panel panel(String open, String closed, int padding) {
 		return new Panel(1L, "g", "Test", true, null, null, open, closed, 0, padding,
-				null, null, null, null, 1, 0, false, null, false, false);
+				null, null, null, null, 1, 0, false, null, false, false, false, null);
 	}
 
 	@Test
