@@ -100,6 +100,12 @@ class VerifizierungEndToEndTest {
 		final Message anleitung = warteAufNachricht(m -> !m.getEmbeds().isEmpty()
 				&& "Account verifizieren".equals(m.getEmbeds().get(0).getTitle()));
 		assertNotNull(anleitung, "Anleitung kam nicht an");
+		// Ausnahme von „pingt nie“: genau der Ersteller (hier der Bot selbst) wird wirklich erwähnt, sonst niemand
+		assertEquals("<@" + bot.getId() + ">", anleitung.getContentRaw());
+		assertEquals(List.of(bot.getId()), anleitung.getMentions().getUsers().stream().map(u -> u.getId()).toList(),
+				"Discord meldet genau diese eine Erwähnung");
+		assertTrue(anleitung.getMentions().getRoles().isEmpty());
+		assertFalse(anleitung.getMentions().mentionsEveryone());
 		final var knopf = ((ActionRow) anleitung.getComponents().get(0)).getButtons().get(0);
 		assertEquals(Verifizierung.KNOPF_PREFIX + id, knopf.getId());
 		assertEquals(1, Database.count("SELECT COUNT(*) FROM ticket_verify_hint WHERE ticket_id = ?", id));
@@ -110,9 +116,11 @@ class VerifizierungEndToEndTest {
 		final Verifizierung.Ausgang a = Verifizierung.auswerten(ticket, panel, bot.getId(), "#2PQ8",
 				new LostManagerKlient.Antwort(LostManagerKlient.Ergebnis.VERKNUEPFT, "#2PQ8", "E2E Probe", 12));
 		Verifizierung.anwenden(guild, kanal, bot.getId(), a);
-		assertNotNull(warteAufNachricht(m -> !m.getEmbeds().isEmpty() && m.getEmbeds().get(0).getDescription() != null
+		final Message zeile = warteAufNachricht(m -> !m.getEmbeds().isEmpty() && m.getEmbeds().get(0).getDescription() != null
 				&& m.getEmbeds().get(0).getDescription().contains("verifiziert") && m.getEmbeds().get(0)
-						.getDescription().contains("`#2PQ8`, Rathaus 12")), "sichtbare Zeile fehlt");
+						.getDescription().contains("`#2PQ8`, Rathaus 12"));
+		assertNotNull(zeile, "sichtbare Zeile fehlt");
+		assertTrue(zeile.getMentions().getUsers().isEmpty(), "die Erfolgszeile pingt niemanden");
 		assertTrue(warteBis(() -> guild.retrieveMemberById(bot.getId()).complete().getRoles().contains(rolle)),
 				"Rolle nicht vergeben");
 		// Die verwaltete Rolle des Bots selbst darf nie als Verifiziert-Rolle durchgehen

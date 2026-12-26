@@ -81,6 +81,8 @@ class VerifizierungTest {
 	String kanalId;
 	Role verifiziert;
 	Guild guild;
+	Map<String, TextChannel> kanaele;
+	final Set<String> mitglieder = java.util.concurrent.ConcurrentHashMap.newKeySet();
 	final List<String[]> aufrufe = new CopyOnWriteArrayList<>();
 	volatile LostManagerKlient.Antwort naechste;
 
@@ -111,8 +113,9 @@ class VerifizierungTest {
 		final Message gesendet = Attrappen.attrappe(Message.class, "anleitung", p, Map.of("getId", a -> "msg-anleitung"));
 		p.ergebnisse.put("ticketkanal.sendMessage", gesendet);
 		verifiziert = rolle(ROLLE, EnumSet.noneOf(Permission.class));
-		final Map<String, TextChannel> kanaele = new HashMap<>();
+		kanaele = new HashMap<>();
 		kanaele.put(kanalId, kanal);
+		mitglieder.clear();
 		final Map<String, Role> rollen = new HashMap<>();
 		rollen.put(ROLLE, verifiziert);
 		guild = gilde(kanaele, rollen, true);
@@ -196,33 +199,229 @@ class VerifizierungTest {
 		assertNull(PanelDao.byId(panelId).orElseThrow().verifyRoleId());
 	}
 
+	@Test
+	void supportRolleUndVerifiziertRolleSchliessenSichAus() {
+		final Panel panel = PanelDao.byId(panelId).orElseThrow();
+		final Map<String, Role> rollen = new HashMap<>();
+		rollen.put(SUPPORT, rolle(SUPPORT, EnumSet.noneOf(Permission.class)));
+		rollen.put(ROLLE, verifiziert);
+		final Guild g = gilde(Map.of(), rollen, true);
+		// Support-Rolle (ohne Server-Rechte, aber mit Ticket-Rechten) als Verifiziert-Rolle: nein
+		final var f = assertThrows(Verwaltung.Fehler.class,
+				() -> Verwaltung.panelFeldSetzen(g, panel, PanelCommand.Field.VERIFIZIERT_ROLLE, SUPPORT));
+		assertTrue(f.getMessage().contains("Support- oder Ping-Rolle"), f.getMessage());
+		// auch über ein anderes Panel desselben Servers
+		final long zweites = PanelDao.create(guildId, "anderes");
+		PanelDao.addRole(zweites, ROLLE, "ping");
+		assertThrows(Verwaltung.Fehler.class,
+				() -> Verwaltung.panelFeldSetzen(g, panel, PanelCommand.Field.VERIFIZIERT_ROLLE, ROLLE));
+		Database.update("DELETE FROM panel_roles WHERE panel_id = ?", zweites);
+		// umgekehrt: die Verifiziert-Rolle wird keine Support-/Ping-Rolle
+		Verwaltung.panelFeldSetzen(g, panel, PanelCommand.Field.VERIFIZIERT_ROLLE, ROLLE);
+		final Panel p2 = PanelDao.byId(zweites).orElseThrow();
+		for (final String art : List.of("support", "ping")) {
+			assertThrows(Verwaltung.Fehler.class, () -> Verwaltung.panelRolle(g, p2, ROLLE, art, false), art);
+		}
+		assertEquals(0, Database.count("SELECT COUNT(*) FROM panel_roles WHERE panel_id = ?", zweites));
+	}
+
 	// ------------------------------------------------------- Anleitung, von selbst
 
+	int wartende(long ticketId) {
+		return Database.count("SELECT COUNT(*) FROM ticket_verify_wartet WHERE ticket_id = ?", ticketId);
+	}
+
+	/** Lässt die Wartezeit des Tickets ablaufen (statt drei Minuten zu warten). */
+	void wartezeitAbgelaufen(long ticketId) {
+		Database.update("UPDATE ticket_verify_wartet SET faellig_at = CURRENT_TIMESTAMP - INTERVAL '1 second' "
+				+ "WHERE ticket_id = ?", ticketId);
+	}
+
+	int uhr() {
+		return Verifizierung.faelligeAbarbeiten(List.of(guild));
+	}
+
 	@Test
-	void anleitungBeimErstenBildDesEroeffnersGenauEinmal() {
+	void zweiBilderInEinerNachrichtSofortGenauEinmal() {
 		verifizierungAn();
 		final Ticket t = ticket(true);
-		new Verifizierung().bearbeiteBild(kanal, EROEFFNER);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 2);
 		assertEquals(1, gesendeteAnleitungen(), p.toString());
 		assertEquals("msg-anleitung", Database.queryOne("SELECT message_id FROM ticket_verify_hint WHERE ticket_id = ?",
 				rs -> rs.getString(1), t.id()).orElse(null));
-		new Verifizierung().bearbeiteBild(kanal, EROEFFNER);
-		// „Neustart“: neue Instanz, gleicher Vermerk in der Datenbank
-		new Verifizierung().bearbeiteBild(kanal, EROEFFNER);
+		assertEquals(0, wartende(t.id()), "keine Wartezeit mehr offen");
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 1);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 3);
+		assertEquals(0, uhr());
 		assertEquals(1, gesendeteAnleitungen(), "nur einmal je Ticket:\n" + p);
 	}
 
 	@Test
-	void keineAnleitungWennPanelAusFremderAutorOderGeschlossen() {
-		final Ticket t = ticket(true);
-		new Verifizierung().bearbeiteBild(kanal, EROEFFNER); // Panel aus (Vorgabe)
+	void zweiBilderInZweiNachrichtenGenauEine() {
 		verifizierungAn();
-		new Verifizierung().bearbeiteBild(kanal, FREMD); // Bild eines anderen (z. B. Team)
+		final Ticket t = ticket(true);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 1);
+		assertEquals(0, gesendeteAnleitungen(), "beim ersten Bild noch nicht:\n" + p);
+		assertEquals(1, wartende(t.id()));
+		// zweites Bild (Profil) in einer eigenen Nachricht, neue Instanz wie nach einem Neustart
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 1);
+		assertEquals(1, gesendeteAnleitungen(), p.toString());
+		assertEquals(0, wartende(t.id()));
+		assertEquals(0, uhr(), "später keine weitere");
+		assertEquals(1, gesendeteAnleitungen());
+	}
+
+	@Test
+	void einBildAnleitungErstNachDreiMinuten() {
+		verifizierungAn();
+		mitglieder.add(EROEFFNER);
+		final Ticket t = ticket(true);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 1);
+		final long sekunden = Database.queryOne("SELECT EXTRACT(EPOCH FROM faellig_at - CURRENT_TIMESTAMP)::bigint "
+				+ "FROM ticket_verify_wartet WHERE ticket_id = ?", rs -> rs.getLong(1), t.id()).orElseThrow();
+		assertTrue(sekunden > 170 && sekunden <= 180, "fällig in drei Minuten: " + sekunden);
+		assertEquals(0, uhr(), "vor Ablauf nichts");
+		assertEquals(0, gesendeteAnleitungen());
+		wartezeitAbgelaufen(t.id());
+		assertEquals(1, uhr(), p.toString());
+		assertEquals(1, gesendeteAnleitungen());
+		assertEquals(1, hinweise(t.id()));
+		assertEquals(0, uhr());
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 1);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 2);
+		assertEquals(1, gesendeteAnleitungen(), "danach keine weitere:\n" + p);
+		assertEquals(0, wartende(t.id()), "nach der Anleitung wird nicht mehr gezählt");
+	}
+
+	@Test
+	void neustartInDerWartezeit() {
+		verifizierungAn();
+		mitglieder.add(EROEFFNER);
+		final Ticket t = ticket(true);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 1);
+		// Neustart: nichts aus dem Speicher, nur die Fälligkeit in der Datenbank; die neue Uhr findet sie.
+		assertEquals(1, wartende(t.id()));
+		wartezeitAbgelaufen(t.id());
+		final Verifizierung nachNeustart = new Verifizierung();
+		assertEquals(1, Verifizierung.faelligeAbarbeiten(List.of(guild)));
+		nachNeustart.bearbeiteBilder(kanal, EROEFFNER, 1);
+		assertEquals(1, gesendeteAnleitungen(), p.toString());
+	}
+
+	@Test
+	void zeitablaufUndZweitesBildFallenZusammen() {
+		verifizierungAn();
+		mitglieder.add(EROEFFNER);
+		// a) zweites Bild kommt, als die Wartezeit schon abgelaufen, die Uhr aber noch nicht dran war
+		final Ticket t = ticket(true);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 1);
+		wartezeitAbgelaufen(t.id());
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 1);
+		assertEquals(0, uhr());
+		assertEquals(1, gesendeteAnleitungen(), p.toString());
+		// b) Uhr hat die Fälligkeit schon genommen, dann kommt das zweite Bild
+		TicketDao.close(t.id(), TEAMLER, null, "closed-1");
+		final TextChannel zweiter = zweiterKanal();
+		final Ticket t2 = TicketDao.byId(TicketDao.create(guildId, panelId, 2, zweiter.getId(), "f2p-2027-2", EROEFFNER))
+				.orElseThrow();
+		new Verifizierung().bearbeiteBilder(zweiter, EROEFFNER, 1);
+		wartezeitAbgelaufen(t2.id());
+		assertEquals(1, uhr());
+		new Verifizierung().bearbeiteBilder(zweiter, EROEFFNER, 1);
+		assertEquals(0, uhr());
+		assertEquals(2, gesendeteAnleitungenAlle(), "je Ticket genau eine:\n" + p);
+		assertEquals(1, hinweise(t2.id()));
+		// gleichzeitig: Uhr und Bild-Pfad beanspruchen denselben Vermerk – nur einer bekommt ihn
+		final Ticket t3 = TicketDao.byId(TicketDao.create(guildId, panelId, 3, "kanal-gleichzeitig-" + guildId,
+				"f2p-2027-3", EROEFFNER)).orElseThrow();
+		final java.util.concurrent.CyclicBarrier start = new java.util.concurrent.CyclicBarrier(8);
+		final java.util.concurrent.atomic.AtomicInteger gewonnen = new java.util.concurrent.atomic.AtomicInteger();
+		final List<Thread> faeden = new java.util.ArrayList<>();
+		for (int i = 0; i < 8; i++) {
+			faeden.add(Thread.ofPlatform().start(() -> {
+				try {
+					start.await();
+					if (Verifizierung.anleitungBeanspruchen(t3.id())) {
+						gewonnen.incrementAndGet();
+					}
+				} catch (final Exception e) {
+					throw new RuntimeException(e);
+				}
+			}));
+		}
+		for (final Thread f : faeden) {
+			try {
+				f.join();
+			} catch (final InterruptedException e) {
+				throw new RuntimeException(e);
+			}
+		}
+		assertEquals(1, gewonnen.get());
+	}
+
+	@Test
+	void folgekategorieGenausoWieErsteKategorie() {
+		verifizierungAn();
+		final TextChannel zweiter = zweiterKanal();
+		TicketDao.create(guildId, panelId, 51, zweiter.getId(), "f2p-2027-51", EROEFFNER);
+		new Verifizierung().bearbeiteBilder(zweiter, EROEFFNER, 2);
+		assertEquals(1, gesendeteAnleitungenAlle(), "maßgeblich ist das Panel, nicht die Kategorie:\n" + p);
+	}
+
+	@Test
+	void nachAblaufNichtsWennGeschlossenErstellerWegOderPanelAus() {
+		verifizierungAn();
+		// geschlossen
+		final Ticket t = ticket(true);
+		mitglieder.add(EROEFFNER);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 1);
+		TicketDao.close(t.id(), TEAMLER, null, "closed-1");
+		wartezeitAbgelaufen(t.id());
+		assertEquals(0, uhr());
+		assertEquals(0, wartende(t.id()), "Fälligkeit ist verbraucht");
+		// Ersteller hat den Server verlassen
+		final TextChannel zweiter = zweiterKanal();
+		final long id2 = TicketDao.create(guildId, panelId, 2, zweiter.getId(), "f2p-2027-2", EROEFFNER);
+		new Verifizierung().bearbeiteBilder(zweiter, EROEFFNER, 1);
+		mitglieder.clear();
+		wartezeitAbgelaufen(id2);
+		assertEquals(0, uhr());
+		// Panel inzwischen aus
+		mitglieder.add(EROEFFNER);
+		TicketDao.close(id2, TEAMLER, null, "closed-2");
+		final TextChannel dritter = zweiterKanal();
+		final long id3 = TicketDao.create(guildId, panelId, 3, dritter.getId(), "f2p-2027-3", EROEFFNER);
+		new Verifizierung().bearbeiteBilder(dritter, EROEFFNER, 1);
+		PanelDao.set(panelId, "verify_enabled", false);
+		wartezeitAbgelaufen(id3);
+		assertEquals(0, uhr());
+		// Ticketkanal gelöscht: Zeile fällt mit dem Ticket weg (ON DELETE CASCADE) bzw. Kanal fehlt
+		assertEquals(0, gesendeteAnleitungenAlle(), p.toString());
+	}
+
+	@Test
+	void keineAnleitungBeiPanelAusOderFremdemAutor() {
+		final Ticket t = ticket(true);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 2); // Panel aus (Vorgabe)
+		verifizierungAn();
+		new Verifizierung().bearbeiteBilder(kanal, FREMD, 2); // Bilder eines anderen (z. B. Team)
+		new Verifizierung().bearbeiteBilder(kanal, FREMD, 1);
 		assertEquals(0, gesendeteAnleitungen(), p.toString());
 		assertEquals(0, hinweise(t.id()));
-		TicketDao.close(t.id(), TEAMLER, null, "closed-1");
-		new Verifizierung().bearbeiteBild(kanal, EROEFFNER);
-		assertEquals(0, gesendeteAnleitungen(), p.toString());
+		assertEquals(0, wartende(t.id()), "fremde Bilder zählen nicht");
+	}
+
+	@Test
+	void uhrNimmtNurTicketsDerEigenenServer() {
+		verifizierungAn();
+		mitglieder.add(EROEFFNER);
+		final Ticket t = ticket(true);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 1);
+		wartezeitAbgelaufen(t.id());
+		final Guild fremd = Attrappen.attrappe(Guild.class, "fremd", p, Map.of("getId", a -> "test-verify-anderer"));
+		assertEquals(0, Verifizierung.faelligeAbarbeiten(List.of(fremd)));
+		assertEquals(1, wartende(t.id()), "fremde Uhr lässt die Fälligkeit liegen");
+		assertEquals(1, uhr());
 	}
 
 	@Test
@@ -230,17 +429,45 @@ class VerifizierungTest {
 		verifizierungAn();
 		final Ticket t = ticket(true);
 		p.scheitern.add("ticketkanal.sendMessage");
-		new Verifizierung().bearbeiteBild(kanal, EROEFFNER);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 2);
 		assertEquals(0, hinweise(t.id()), "Vermerk zurückgenommen");
 		p.scheitern.clear();
-		new Verifizierung().bearbeiteBild(kanal, EROEFFNER);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 2);
 		assertEquals(1, hinweise(t.id()));
 		assertEquals(2, gesendeteAnleitungen());
 	}
 
 	@Test
+	void anleitungPingtNurDenErsteller() {
+		final var data = Verifizierung.anleitung(4711, EROEFFNER);
+		assertEquals("<@" + EROEFFNER + ">", data.getContent());
+		assertEquals(Set.of(EROEFFNER), data.getMentionedUsers(), "erlaubt ist genau diese User-ID");
+		assertTrue(data.getMentionedRoles().isEmpty(), "keine Rollen");
+		assertTrue(data.getAllowedMentions().isEmpty(), "keine Art pauschal (kein everyone/here, keine Rollen, keine Nutzer)");
+		final var ohne = Verifizierung.anleitung(4711, "kein-snowflake");
+		assertEquals("", ohne.getContent());
+		assertTrue(ohne.getMentionedUsers().isEmpty());
+		// die Erfolgszeile im Ticket pingt weiter niemanden (Erwähnung nur im Embed)
+		final var a = Verifizierung.auswerten(ticket(true), null, EROEFFNER, "#2PQ8LYJUV", naechste);
+		assertTrue(a.sichtbar().getDescription().contains("<@" + EROEFFNER + ">"));
+	}
+
+	TextChannel zweiterKanal() {
+		final TextChannel k = Attrappen.kanalUnion(p, "ticketkanal2", "5" + (System.nanoTime() % 100000000000000L),
+				"f2p-2027-2");
+		p.ergebnisse.put("ticketkanal2.sendMessage", p.ergebnisse.get("ticketkanal.sendMessage"));
+		kanaele.put(k.getId(), k);
+		return k;
+	}
+
+	int gesendeteAnleitungenAlle() {
+		return (int) p.alle().stream().filter(z -> z.startsWith("ticketkanal.sendMessage(")
+				|| z.startsWith("ticketkanal2.sendMessage(")).count();
+	}
+
+	@Test
 	void anleitungUndFormularPassenZuDiscordsGrenzen() {
-		final var data = Verifizierung.anleitung(4711);
+		final var data = Verifizierung.anleitung(4711, EROEFFNER);
 		assertEquals("Account verifizieren", data.getEmbeds().get(0).getTitle());
 		assertTrue(data.getEmbeds().get(0).getDescription().contains("Mehr Einstellungen"));
 		assertTrue(data.getEmbeds().get(0).getDescription().contains("nicht in den Chat"));
@@ -273,9 +500,9 @@ class VerifizierungTest {
 				Attrappen.slash(p, "ticket", "verifizierung", List.of(), guild, team, kanal));
 		assertEquals(1, gesendeteAnleitungen(), p.toString());
 		assertEquals(1, hinweise(t.id()));
-		// danach kommt sie beim ersten Bild nicht noch einmal
+		// danach kommt sie von selbst nicht noch einmal
 		verifizierungAn();
-		new Verifizierung().bearbeiteBild(kanal, EROEFFNER);
+		new Verifizierung().bearbeiteBilder(kanal, EROEFFNER, 2);
 		assertEquals(1, gesendeteAnleitungen());
 	}
 
@@ -565,7 +792,8 @@ class VerifizierungTest {
 				"getId", a -> guildId,
 				"getName", a -> "Testserver",
 				"getTextChannelById", a -> kanaele.get(String.valueOf(a[0])),
-				"getMemberById", a -> null,
+				"getMemberById", a -> mitglieder.contains(String.valueOf(a[0]))
+						? Attrappen.mitglied(p, String.valueOf(a[0]), List.of(), Set.of()) : null,
 				"getRoleById", a -> rollen.get(String.valueOf(a[0])),
 				"getSelfMember", a -> selbst,
 				"getCategoryById", a -> null));

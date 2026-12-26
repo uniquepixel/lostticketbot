@@ -349,10 +349,18 @@ ALTER TABLE panels ADD COLUMN IF NOT EXISTS verify_enabled BOOLEAN NOT NULL DEFA
 -- Rolle, die der Bot bei Erfolg auf diesem Server vergibt (leer = keine).
 ALTER TABLE panels ADD COLUMN IF NOT EXISTS verify_role_id TEXT;
 
--- Die Anleitung kommt je Ticket nur einmal von selbst (beim ersten Bild des
--- Eröffners). Steht hier, damit das einen Neustart übersteht.
+-- Die Anleitung kommt je Ticket nur einmal von selbst (ab zwei Bildern des
+-- Erstellers sofort, sonst 3 Minuten nach dem ersten). Steht hier, damit das
+-- einen Neustart übersteht.
 CREATE TABLE IF NOT EXISTS ticket_verify_hint (
     ticket_id  BIGINT PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE,
     sent_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     message_id TEXT
+);
+
+-- Wartezeit nach dem ersten Bild: gezählte Bilder und Fälligkeit (Nachtrag 2, 26.12.2026).
+CREATE TABLE IF NOT EXISTS ticket_verify_wartet (
+    ticket_id  BIGINT PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE,
+    bilder     INT NOT NULL DEFAULT 0,
+    faellig_at TIMESTAMP NOT NULL
 );

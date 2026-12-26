@@ -260,6 +260,14 @@ public final class Verwaltung {
 		if (r.isPublicRole() || r.isManaged()) {
 			throw new Fehler("Die Rolle " + r.getName() + " kann der Bot nicht vergeben.");
 		}
+		// Team-Rechte im Ticket-Bot hängen an den Support-Rollen der Panels, nicht an Server-Rechten
+		// (Visibility.darfVerwalten). Eine Support-/Ping-Rolle als Verifiziert-Rolle hieße: jeder
+		// verifizierte Bewerber sieht und verwaltet alle Tickets dieses Panels. (Fremdprüfung 26.12.2026)
+		if (Database.count("SELECT COUNT(*) FROM panel_roles pr JOIN panels p ON p.id = pr.panel_id "
+				+ "WHERE p.guild_id = ? AND pr.role_id = ?", guild.getId(), roleId) > 0) {
+			throw new Fehler("Die Rolle " + r.getName() + " ist Support- oder Ping-Rolle eines Panels – die darf nicht "
+					+ "jeder Bewerber per Knopf bekommen.");
+		}
 		final var zuViel = java.util.EnumSet.copyOf(VERBOTEN_FUER_VERIFIZIERT);
 		zuViel.retainAll(r.getPermissions());
 		if (!zuViel.isEmpty()) {
@@ -308,6 +316,11 @@ public final class Verwaltung {
 			// @everyone als Support-Rolle machte jedes Ticket des Panels für alle
 			// lesbar, als Ping-Rolle pingte es den ganzen Server.
 			throw new Fehler("@everyone geht hier nicht.");
+		}
+		// Gegenstück zu pruefeVerifiziertRolle: eine Rolle, die Bewerber per Knopf bekommen, wird nie Team-Rolle.
+		if (Database.count("SELECT COUNT(*) FROM panels WHERE guild_id = ? AND verify_role_id = ?", guild.getId(), id) > 0) {
+			throw new Fehler("Die Rolle " + rolle.getName() + " vergibt der Bot nach dem Verifizieren an Bewerber – "
+					+ "sie kann keine Support- oder Ping-Rolle sein.");
 		}
 		PanelDao.addRole(panel.id(), id, kind);
 		return id;

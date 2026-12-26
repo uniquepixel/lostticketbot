@@ -45,8 +45,10 @@ import verwaltung.Verwaltung;
  *
  * <ul>
  * <li><b>Wann:</b> je Panel schaltbar ({@code VERIFIZIERUNG}, Vorgabe aus). Die Anleitung kommt
- * von selbst genau einmal, sobald der Eröffner das erste Bild schickt (Dorf/Profil) – vermerkt in
- * {@code ticket_verify_hint}, übersteht also einen Neustart. Das Team schickt sie mit
+ * von selbst genau einmal: sobald der Ersteller zwei Bilder geschickt hat (Dorf und Profil), sonst
+ * {@value #WARTEZEIT_S} Sekunden nach dem ersten – Vermerk und Fälligkeit stehen in der Datenbank
+ * ({@code ticket_verify_hint}, {@code ticket_verify_wartet}), überstehen also einen Neustart. Die
+ * Anleitung pingt den Ersteller (einzige Ausnahme, siehe {@link #anleitung}). Das Team schickt sie mit
  * {@code /ticket verifizierung} jederzeit.</li>
  * <li><b>Wer:</b> nur der Eröffner, nur im offenen Ticket; mehrere Accounts nacheinander gehen.
  * Höchstens {@link Versuchsbremse#MAX} Versuche in zehn Minuten.</li>
@@ -57,7 +59,7 @@ import verwaltung.Verwaltung;
  * nie im Kanal, Log, in der Datenbank oder einer Fehlermeldung. Formulare sind keine Nachrichten,
  * der Mitschnitt sieht sie nicht.</li>
  * <li><b>Erfolg:</b> Rolle {@code VERIFIZIERT_ROLLE} des Panels (falls gesetzt) und eine sichtbare
- * Zeile im Ticket (Name, Tag, Rathaus). Der Spitzname bleibt. Gepingt wird niemand.</li>
+ * Zeile im Ticket (Name, Tag, Rathaus). Der Spitzname bleibt. Die Zeile pingt niemanden.</li>
  * </ul>
  */
 public class Verifizierung extends ListenerAdapter {
@@ -90,34 +92,72 @@ public class Verifizierung extends ListenerAdapter {
 			Der Token gilt nur kurz – kopier ihn direkt vorher. Bitte **nicht in den Chat** schreiben, nur ins Fenster.
 			Mehrere Accounts? Einfach nacheinander verifizieren.""";
 
-	public static MessageCreateData anleitung(long ticketId) {
-		return new MessageCreateBuilder()
+	/** Wartezeit nach dem ersten Bild, bis die Anleitung auch ohne zweites kommt (Orga, Nachtrag 2). */
+	static final int WARTEZEIT_S = 180;
+
+	/**
+	 * Die Anleitung samt Knopf. <b>Bewusste, enge Ausnahme von „der Bot pingt nie“</b> (Orga-Wunsch,
+	 * 26.12.2026): sie erwähnt den Ticket-Ersteller mit {@code <@id>} und pingt ihn wirklich. Erlaubt
+	 * ist ausschließlich diese eine User-ID – keine Rollen, kein everyone/here, keine anderen Nutzer.
+	 */
+	public static MessageCreateData anleitung(long ticketId, String erstellerId) {
+		final MessageCreateBuilder b = new MessageCreateBuilder()
 				.setEmbeds(MessageUtil.embed("Account verifizieren", ANLEITUNG, FARBE))
 				.setComponents(ActionRow.of(Button.success(KNOPF_PREFIX + ticketId, "Account verifizieren")))
-				.build();
+				.setAllowedMentions(java.util.EnumSet.noneOf(Message.MentionType.class));
+		if (erstellerId != null && erstellerId.matches("\\d{15,20}")) {
+			b.setContent("<@" + erstellerId + ">").mentionUsers(erstellerId);
+		}
+		return b.build();
 	}
 
-	/** Schickt die Anleitung und vermerkt sie (auch für den Team-Befehl). */
+	/** Schickt die Anleitung und vermerkt sie (Team-Befehl: auch bei Panel aus, auch ein zweites Mal). */
 	public static void anleitungSenden(TextChannel kanal, Ticket ticket) {
-		kanal.sendMessage(anleitung(ticket.id())).queue(
+		Database.update("INSERT INTO ticket_verify_hint (ticket_id) VALUES (?) ON CONFLICT (ticket_id) DO NOTHING",
+				ticket.id());
+		Database.update("DELETE FROM ticket_verify_wartet WHERE ticket_id = ?", ticket.id());
+		kanal.sendMessage(anleitung(ticket.id(), ticket.ownerId())).queue(
 				m -> vermerkeNachricht(ticket.id(), m.getId()),
 				e -> System.err.println("Verifizierung: Anleitung in " + kanal.getName() + " nicht gesendet: "
 						+ e.getMessage()));
-		Database.update("INSERT INTO ticket_verify_hint (ticket_id) VALUES (?) ON CONFLICT (ticket_id) DO NOTHING",
-				ticket.id());
+	}
+
+	/** Gilt die Anleitung von selbst für dieses Ticket und diesen Autor? */
+	static boolean betrifft(Ticket t, Panel p, String autorId) {
+		return t != null && p != null && t.status() == Ticket.Status.OPEN && p.verifyEnabled()
+				&& autorId != null && autorId.equals(t.ownerId());
 	}
 
 	/**
-	 * Soll die Anleitung jetzt von selbst kommen? Vermerkt sie dabei (eine Zeile je Ticket,
-	 * {@code ON CONFLICT}), so dass zwei Bilder kurz hintereinander nur eine auslösen.
+	 * Vermerkt die Anleitung als gesendet – genau eine Zeile je Ticket ({@code ON CONFLICT}). Nur wer
+	 * diesen Vermerk bekommt, sendet; so gibt es auch dann nur eine, wenn Zeitablauf und zweites Bild
+	 * zusammenfallen.
 	 */
-	static boolean anleitungVormerken(Ticket t, Panel p, String autorId) {
-		if (t == null || p == null || t.status() != Ticket.Status.OPEN || !p.verifyEnabled()
-				|| autorId == null || !autorId.equals(t.ownerId())) {
+	static boolean anleitungBeanspruchen(long ticketId) {
+		return Database.update("INSERT INTO ticket_verify_hint (ticket_id) VALUES (?) ON CONFLICT (ticket_id) DO NOTHING",
+				ticketId) == 1;
+	}
+
+	/**
+	 * Zählt {@code anzahl} Bilder des Autors. Ab insgesamt zwei Bildern (Dorf und Profil, auch in
+	 * getrennten Nachrichten) wird die Anleitung sofort beansprucht ({@code true} = jetzt senden). Beim
+	 * ersten Bild steht in {@code ticket_verify_wartet} eine Fälligkeit in {@link #WARTEZEIT_S}
+	 * Sekunden – in der Datenbank, damit sie einen Neustart übersteht.
+	 */
+	static boolean bilderZaehlen(Ticket t, Panel p, String autorId, int anzahl) {
+		if (anzahl <= 0 || !betrifft(t, p, autorId)
+				|| Database.count("SELECT COUNT(*) FROM ticket_verify_hint WHERE ticket_id = ?", t.id()) > 0) {
 			return false;
 		}
-		return Database.update("INSERT INTO ticket_verify_hint (ticket_id) VALUES (?) ON CONFLICT (ticket_id) DO NOTHING",
-				t.id()) == 1;
+		final int bilder = Database.queryOne("INSERT INTO ticket_verify_wartet (ticket_id, bilder, faellig_at) "
+				+ "VALUES (?, ?, CURRENT_TIMESTAMP + make_interval(secs => ?)) ON CONFLICT (ticket_id) "
+				+ "DO UPDATE SET bilder = ticket_verify_wartet.bilder + EXCLUDED.bilder RETURNING bilder",
+				rs -> rs.getInt(1), t.id(), anzahl, WARTEZEIT_S).orElse(0);
+		if (bilder < 2) {
+			return false;
+		}
+		Database.update("DELETE FROM ticket_verify_wartet WHERE ticket_id = ?", t.id());
+		return anleitungBeanspruchen(t.id());
 	}
 
 	static void vormerkungZuruecknehmen(long ticketId) {
@@ -147,40 +187,103 @@ public class Verifizierung extends ListenerAdapter {
 			return; // Threads im Ticket: die Anleitung gehört in den Ticketkanal selbst
 		}
 		final Message m = event.getMessage();
-		final boolean bild = TranscriptRecorder.anhaengeVon(m).stream()
-				.anyMatch(a -> istBild(a.getFileName(), a.getContentType()));
-		if (!bild) {
+		final int bilder = (int) TranscriptRecorder.anhaengeVon(m).stream()
+				.filter(a -> istBild(a.getFileName(), a.getContentType())).count();
+		if (bilder == 0) {
 			return;
 		}
 		final String autor = event.getAuthor().getId();
-		ARBEIT.execute(() -> bearbeiteBild(kanal, autor));
+		ARBEIT.execute(() -> bearbeiteBilder(kanal, autor, bilder));
 	}
 
-	/** Nach einem Bild des Autors im Kanal: ggf. die Anleitung schicken. */
-	void bearbeiteBild(TextChannel kanal, String autorId) {
+	/** Nach {@code anzahl} Bildern des Autors im Kanal: zählen, ab dem zweiten die Anleitung schicken. */
+	void bearbeiteBilder(TextChannel kanal, String autorId, int anzahl) {
 		try {
 			final Optional<Ticket> t = TicketDao.byChannel(kanal.getId());
 			if (t.isEmpty() || t.get().panelId() == null) {
 				return;
 			}
 			final Optional<Panel> p = PanelDao.byId(t.get().panelId());
-			if (p.isEmpty() || !anleitungVormerken(t.get(), p.get(), autorId)) {
+			if (p.isEmpty() || !bilderZaehlen(t.get(), p.get(), autorId, anzahl)) {
 				return;
 			}
-			final long id = t.get().id();
-			kanal.sendMessage(anleitung(id)).queue(
-					m -> vermerkeNachricht(id, m.getId()),
-					e -> {
-						System.err.println("Verifizierung: Anleitung in " + kanal.getName() + " nicht gesendet: "
-								+ e.getMessage());
-						vormerkungZuruecknehmen(id);
-					});
-			DiscordLog.zeile(kanal.getGuild().getId(), "Verifizierung: Anleitung in " + kanal.getName()
-					+ " geschickt (erstes Bild des Eröffners)");
+			senden(kanal, t.get(), "zwei Bilder des Erstellers");
 		} catch (final Throwable e) {
 			System.err.println("Verifizierung: Anleitung nicht geprüft (" + e.getClass().getSimpleName() + ": "
 					+ e.getMessage() + ")");
 		}
+	}
+
+	/** Sendet die schon beanspruchte Anleitung; scheitert das, wird der Vermerk zurückgenommen. */
+	private static void senden(TextChannel kanal, Ticket t, String anlass) {
+		final long id = t.id();
+		kanal.sendMessage(anleitung(id, t.ownerId())).queue(
+				m -> vermerkeNachricht(id, m.getId()),
+				e -> {
+					System.err.println("Verifizierung: Anleitung in " + kanal.getName() + " nicht gesendet: "
+							+ e.getMessage());
+					vormerkungZuruecknehmen(id);
+				});
+		DiscordLog.zeile(t.guildId(), "Verifizierung: Anleitung in " + kanal.getName()
+				+ " geschickt (" + anlass + ")");
+	}
+
+	/**
+	 * Arbeitet fällige Wartezeiten der gegebenen Server ab (nur deren Tickets – die Tests teilen sich
+	 * die Datenbank mit fremden Server-IDs). Jede Fälligkeit wird beim Nehmen gelöscht, gesendet wird
+	 * nur, wenn das Ticket noch offen ist, das Panel die Verifizierung noch an hat, der Ersteller noch
+	 * auf dem Server ist und es noch keine Anleitung gab.
+	 *
+	 * @return Zahl der gesendeten Anleitungen
+	 */
+	static int faelligeAbarbeiten(java.util.Collection<Guild> gilden) {
+		int gesendet = 0;
+		for (final Guild g : gilden) {
+			final java.util.List<Long> faellig = Database.query("DELETE FROM ticket_verify_wartet w USING tickets t "
+					+ "WHERE t.id = w.ticket_id AND t.guild_id = ? AND w.faellig_at <= CURRENT_TIMESTAMP "
+					+ "RETURNING w.ticket_id", rs -> rs.getLong(1), g.getId());
+			for (final long id : faellig) {
+				try {
+					final Ticket t = TicketDao.byId(id).orElse(null);
+					final Panel p = t == null || t.panelId() == null ? null : PanelDao.byId(t.panelId()).orElse(null);
+					if (!betrifft(t, p, t == null ? null : t.ownerId()) || g.getMemberById(t.ownerId()) == null) {
+						continue;
+					}
+					final TextChannel kanal = t.channelId() == null ? null : g.getTextChannelById(t.channelId());
+					if (kanal == null || !anleitungBeanspruchen(id)) {
+						continue;
+					}
+					senden(kanal, t, "ein Bild, " + (WARTEZEIT_S / 60) + " Minuten ohne zweites");
+					gesendet++;
+				} catch (final Throwable e) {
+					System.err.println("Verifizierung: fällige Anleitung für Ticket " + id + " nicht geprüft ("
+							+ e.getClass().getSimpleName() + ")");
+				}
+			}
+		}
+		return gesendet;
+	}
+
+	private static final java.util.concurrent.atomic.AtomicBoolean UHR_LAEUFT = new java.util.concurrent.atomic.AtomicBoolean();
+
+	@Override
+	public void onReady(@Nonnull net.dv8tion.jda.api.events.session.ReadyEvent event) {
+		if (!UHR_LAEUFT.compareAndSet(false, true)) {
+			return;
+		}
+		final net.dv8tion.jda.api.JDA jda = event.getJDA();
+		final java.util.concurrent.ScheduledExecutorService uhr = Executors.newSingleThreadScheduledExecutor(r -> {
+			final Thread t = new Thread(r, "verify-wartezeit");
+			t.setDaemon(true);
+			return t;
+		});
+		uhr.scheduleWithFixedDelay(() -> {
+			try {
+				faelligeAbarbeiten(jda.getGuilds());
+			} catch (final Throwable e) {
+				System.err.println("Verifizierung: Wartezeiten nicht geprüft (" + e.getClass().getSimpleName() + ")");
+			}
+		}, 20, 15, java.util.concurrent.TimeUnit.SECONDS);
 	}
 
 	// -----------------------------------------------------------------------
@@ -273,7 +376,8 @@ public class Verifizierung extends ListenerAdapter {
 					hook.editOriginalEmbeds(a.erfolg()
 							? MessageUtil.embed("Verifiziert", a.antwort(), FARBE)
 							: MessageUtil.error(a.antwort())).queue();
-				}));
+				}), e -> System.err.println("Verifizierung: Formular von " + userId + " nicht quittiert ("
+						+ e.getClass().getSimpleName() + ") – nichts geprüft"));
 	}
 
 	// -----------------------------------------------------------------------
@@ -308,8 +412,12 @@ public class Verifizierung extends ListenerAdapter {
 		final String name = a.name() == null ? null : MarkdownSanitizer.escape(a.name());
 		final String account = name == null ? tagMd
 				: "**" + name + "** (" + tagMd + (a.rathaus() == null ? "" : ", Rathaus " + a.rathaus()) + ")";
-		final String journal = "Verifizierung in " + ticket.channelName() + ": " + userId + " " + tag + " → "
-				+ a.ergebnis();
+		// Den Tag nur loggen, wenn er nachweislich ein Account ist: wer Tag und Token vertauscht, hätte den
+		// Token sonst im Journal und im Log-Kanal (Fremdprüfung 26.12.2026).
+		final boolean echterTag = a.ergebnis() == LostManagerKlient.Ergebnis.VERKNUEPFT
+				|| a.ergebnis() == LostManagerKlient.Ergebnis.SCHON_DEINER || a.ergebnis() == LostManagerKlient.Ergebnis.ANDERER;
+		final String journal = "Verifizierung in " + ticket.channelName() + ": " + userId + " "
+				+ (echterTag ? tag : "<Tag nicht geprüft>") + " → " + a.ergebnis();
 		return switch (a.ergebnis()) {
 			case VERKNUEPFT, SCHON_DEINER -> new Ausgang(true,
 					"Dein Account " + account + " ist verifiziert"
