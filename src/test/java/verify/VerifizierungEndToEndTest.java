@@ -123,6 +123,13 @@ class VerifizierungEndToEndTest {
 		assertTrue(zeile.getMentions().getUsers().isEmpty(), "die Erfolgszeile pingt niemanden");
 		assertTrue(warteBis(() -> guild.retrieveMemberById(bot.getId()).complete().getRoles().contains(rolle)),
 				"Rolle nicht vergeben");
+		// Kanalname bleibt und bekommt genau einmal „-verifiziert“ (auch beim zweiten Account)
+		Verifizierung.nameErgaenzen(guild, id);
+		assertTrue(warteBis(() -> "e2e-verify-verifiziert".equals(guild.getTextChannelById(kanal.getId()).getName())),
+				"Kanalname nicht ergänzt");
+		Verifizierung.nameErgaenzen(guild, id);
+		assertEquals("e2e-verify-verifiziert", TicketDao.byId(id).orElseThrow().channelName());
+		assertEquals("e2e-verify-verifiziert", guild.getTextChannelById(kanal.getId()).getName());
 		// Die verwaltete Rolle des Bots selbst darf nie als Verifiziert-Rolle durchgehen
 		final Role eigene = guild.getBotRole();
 		if (eigene != null) {

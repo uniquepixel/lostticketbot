@@ -32,6 +32,7 @@ import net.dv8tion.jda.api.interactions.modals.ModalMapping;
 import net.dv8tion.jda.api.utils.MarkdownSanitizer;
 import net.dv8tion.jda.api.utils.messages.MessageCreateBuilder;
 import net.dv8tion.jda.api.utils.messages.MessageCreateData;
+import ticket.TicketService;
 import transcript.TranscriptRecorder;
 import util.DiscordLog;
 import util.Hintergrund;
@@ -376,6 +377,9 @@ public class Verifizierung extends ListenerAdapter {
 					hook.editOriginalEmbeds(a.erfolg()
 							? MessageUtil.embed("Verifiziert", a.antwort(), FARBE)
 							: MessageUtil.error(a.antwort())).queue();
+					if (a.erfolg() && guild != null) {
+						nameErgaenzen(guild, ticketId);
+					}
 				}), e -> System.err.println("Verifizierung: Formular von " + userId + " nicht quittiert ("
 						+ e.getClass().getSimpleName() + ") – nichts geprüft"));
 	}
@@ -459,6 +463,15 @@ public class Verifizierung extends ListenerAdapter {
 			kanal.sendMessageEmbeds(a.sichtbar()).queue(null,
 					e -> System.err.println("Verifizierung: Zeile in " + kanal.getName() + " nicht gesendet: "
 							+ e.getMessage()));
+		}
+	}
+
+	/** Hängt „verifiziert“ an den Kanalnamen. Reine Anzeige: ein Fehler hier ändert nichts am Ergebnis. */
+	static void nameErgaenzen(Guild guild, long ticketId) {
+		try {
+			TicketService.verifiziertAnhaengen(guild, ticketId);
+		} catch (final RuntimeException e) {
+			System.err.println("Verifizierung: Kanalname von Ticket " + ticketId + " nicht ergänzt: " + e.getMessage());
 		}
 	}
 

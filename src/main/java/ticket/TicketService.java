@@ -530,6 +530,65 @@ public final class TicketService {
 		}
 	}
 
+	/** Anhang am Kanalnamen, sobald sich der Eroeffner verifiziert hat (Wunsch der Orga, 27.12.2026). */
+	static final String VERIFIZIERT_ANHANG = "-verifiziert";
+
+	/** Der bisherige Name mit Anhang; hat er ihn schon, bleibt er, wie er ist. */
+	static String mitVerifiziertAnhang(String name) {
+		if (name.endsWith(VERIFIZIERT_ANHANG)) {
+			return name;
+		}
+		final int platz = 100 - VERIFIZIERT_ANHANG.length();
+		return (name.length() > platz ? name.substring(0, platz) : name) + VERIFIZIERT_ANHANG;
+	}
+
+	/**
+	 * Haengt "-verifiziert" an den Namen des offenen Ticketkanals. Laesst Discord
+	 * gerade nicht umbenennen, wird es spaeter nachgeholt — bewusst nicht ueber
+	 * {@link #nachziehen}, das auch Kategorie und Rechte anfasst.
+	 */
+	public static void verifiziertAnhaengen(Guild guild, long ticketId) {
+		verifiziertAnhaengen(guild, ticketId, 0);
+	}
+
+	private static void verifiziertAnhaengen(Guild guild, long ticketId, int versuch) {
+		final JDA.Status status = guild.getJDA() == null ? null : guild.getJDA().getStatus();
+		if (status == JDA.Status.SHUTTING_DOWN || status == JDA.Status.SHUTDOWN) {
+			return;
+		}
+		final long warten;
+		synchronized (sperre("ticket:" + ticketId)) {
+			final Optional<Ticket> ticket = TicketDao.byId(ticketId);
+			if (ticket.isEmpty() || !ticket.get().isOpen()) {
+				return;
+			}
+			final TextChannel channel = guild.getTextChannelById(ticket.get().channelId());
+			if (channel == null) {
+				return;
+			}
+			final String name = mitVerifiziertAnhang(channel.getName());
+			if (name.equals(channel.getName())) {
+				return;
+			}
+			if (umbenennenMoeglichIn(channel.getId()) == 0L && umbenennenMitFrist(channel, name, "Account verifiziert")) {
+				TicketDao.setChannelName(ticketId, name);
+				return;
+			}
+			warten = umbenennenMoeglichIn(channel.getId()) + 1_000L;
+		}
+		if (versuch + 1 >= NACHZIEHEN_HOECHSTENS) {
+			System.err.println("Ticket " + ticketId + ": „verifiziert“ ließ sich nicht an den Kanalnamen anhängen.");
+			return;
+		}
+		NACHZIEHEN.schedule(() -> {
+			try {
+				verifiziertAnhaengen(guild, ticketId, versuch + 1);
+			} catch (final RuntimeException e) {
+				System.err.println("Ticket " + ticketId + ": Kanalname nicht ergänzt: " + e);
+			}
+		}, warten, java.util.concurrent.TimeUnit.MILLISECONDS);
+	}
+
 	/** Nur fuer Tests: vergisst die Buchfuehrung eines Kanals. */
 	static void umbenennungenVergessen(String channelId) {
 		UMBENENNUNGEN.remove(channelId);

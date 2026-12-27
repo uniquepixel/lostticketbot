@@ -553,6 +553,7 @@ class VerifizierungTest {
 				p.toString());
 		assertTrue(p.alle().stream().anyMatch(z -> z.startsWith("hook.editOriginalEmbeds(") && z.contains("ist verifiziert")),
 				p.toString());
+		assertTrue(p.warteAuf("setName(f2p-2027-1-verifiziert)"), p.toString());
 		assertFalse(p.toString().contains(TOKEN), "Token im Discord-Protokoll:\n" + p);
 		assertFalse(alles.contains(TOKEN), "Token in der Ausgabe:\n" + alles);
 		assertTrue(alles.contains("Verifizierung in f2p-2027-1: " + EROEFFNER + " #2PQ8LYJUV → VERKNUEPFT"), alles);
